@@ -24,7 +24,13 @@ internal data class CachedIptvGuide(
  * next to the IPTV source file, tied to a fingerprint of the current sources.
  */
 internal object IptvGuideCache {
-    private const val CacheVersion = 2
+    /**
+     * Raised to 3 with the Xtream VOD catalogues: caches written before that hold the truncated
+     * ~20k movie list with no series, and would otherwise be shown until they expired.
+     * Raised to 4 when playlist episodes were filed under their show: caches written by 0.1.353
+     * hold every episode as a movie, which inflated the count and emptied the Series tab.
+     */
+    private const val CacheVersion = 4
     private const val FileName = "guide-cache.json.gz"
     private val json = Json {
         ignoreUnknownKeys = true

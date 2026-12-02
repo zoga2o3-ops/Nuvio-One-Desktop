@@ -49,6 +49,110 @@ import com.nuvio.app.core.ui.NuvioAsyncImage
 import java.nio.file.Path
 import java.util.Locale
 
+/** The episode list of one series, grouped by season. */
+@Composable
+internal fun IptvSeriesEpisodesPane(
+    series: VodItem,
+    loading: Boolean,
+    onBack: () -> Unit,
+    onPlayEpisode: (VodEpisode) -> Unit,
+) {
+    val seasons = remember(series.key, series.episodes) {
+        series.episodes.groupBy { it.season }.toSortedMap()
+    }
+    Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 18.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("Back", fontSize = 12.sp, color = IptvDim) }
+            Spacer(Modifier.width(4.dp))
+            Column(Modifier.weight(1f)) {
+                Text(series.name, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp)
+                Text(
+                    when {
+                        loading -> "Loading episodes…"
+                        series.episodes.isEmpty() -> "No episodes listed for this series"
+                        else -> series.group
+                    },
+                    fontSize = 11.5.sp,
+                    color = IptvDim,
+                )
+            }
+            Text("${series.episodes.size}", fontSize = 12.sp, color = IptvDim)
+        }
+        Spacer(Modifier.height(14.dp))
+
+        if (series.episodes.isEmpty()) {
+            Column(
+                Modifier.fillMaxWidth().height(260.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(IptvPanel)
+                    .border(1.dp, IptvBorderSoft, RoundedCornerShape(14.dp)),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Icon(Icons.Filled.VideoLibrary, contentDescription = null, tint = IptvDim, modifier = Modifier.size(34.dp))
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    if (loading) "Fetching the episode list from your provider…"
+                    else "This series has no episode list. Movies in your playlist open directly.",
+                    fontSize = 12.5.sp,
+                    color = IptvMuted,
+                )
+            }
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                seasons.forEach { (season, episodes) ->
+                    item(key = "season-$season") {
+                        Text(
+                            "Season $season",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = IptvMuted,
+                            modifier = Modifier.padding(top = 10.dp, bottom = 4.dp),
+                        )
+                    }
+                    items(episodes, key = { "${it.season}-${it.number}-${it.url}" }) { episode ->
+                        EpisodeRow(episode = episode, onClick = { onPlayEpisode(episode) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EpisodeRow(episode: VodEpisode, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(9.dp))
+            .background(IptvPanel)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(30.dp).clip(RoundedCornerShape(15.dp)).background(IptvRaised),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = IptvMuted, modifier = Modifier.size(16.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Text(
+            "${episode.number}. ${episode.title}",
+            fontSize = 12.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        episode.durationSeconds?.takeIf { it > 0 }?.let { seconds ->
+            Text(formatVodDuration(seconds.toLong()), fontSize = 10.5.sp, color = IptvDim)
+        }
+    }
+}
+
 /** Movies and Series pages: a poster grid over the playlist's on-demand entries. */
 @Composable
 internal fun IptvVodGridPane(
@@ -170,276 +274,8 @@ private fun VodCard(movie: VodItem, onClick: () -> Unit) {
     }
 }
 
-/** Recordings page: local files plus what the TV and phone saved on the SMB share. */
 @Composable
-internal fun IptvRecordingsPane(
-    recordings: List<Path>,
-    shared: List<SharedRecording>,
-    smbConfigured: Boolean,
-    smbLabel: String?,
-    scanning: Boolean,
-    scanError: String?,
-    busy: IptvRecordingExport.Progress?,
-    busyTitle: String?,
-    onPlay: (Path) -> Unit,
-    onDelete: (Path) -> Unit,
-    onRefresh: () -> Unit,
-    onOpenFolder: () -> Unit,
-    onChangeFolder: () -> Unit,
-    onExportLocal: (Path) -> Unit,
-    onPlayShared: (SharedRecording) -> Unit,
-    onCombineShared: (SharedRecording, Boolean) -> Unit,
-    onExportShared: (SharedRecording, Boolean) -> Unit,
-    onDeleteShared: (SharedRecording) -> Unit,
-    onRecordingSettings: () -> Unit,
-) {
-    var action by remember { mutableStateOf<Pair<SharedRecording, String>?>(null) }
-    var deleteShared by remember { mutableStateOf<SharedRecording?>(null) }
-
-    Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 18.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Recordings", fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp)
-                Text(
-                    buildString {
-                        append("${recordings.size} on this computer")
-                        if (smbConfigured) append(" \u00B7 ${shared.size} on the share")
-                        append(" \u00B7 ${IptvRecordingStore.folder()}")
-                    },
-                    fontSize = 11.5.sp,
-                    color = IptvDim,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            TextButton(onClick = onRefresh) {
-                Icon(Icons.Filled.Refresh, contentDescription = null, tint = IptvMuted, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(if (scanning) "Scanning..." else "Refresh", fontSize = 12.sp, color = IptvMuted)
-            }
-            TextButton(onClick = onRecordingSettings) {
-                Icon(Icons.Filled.Folder, contentDescription = null, tint = IptvMuted, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Share & export", fontSize = 12.sp, color = IptvMuted)
-            }
-            TextButton(onClick = onChangeFolder) { Text("Change folder", fontSize = 12.sp, color = IptvMuted) }
-            TextButton(onClick = onOpenFolder) { Text("Open folder", fontSize = 12.sp, color = IptvMuted) }
-        }
-        Spacer(Modifier.height(14.dp))
-
-        busy?.let { progress ->
-            Column(
-                Modifier.fillMaxWidth().padding(bottom = 12.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(IptvPanel)
-                    .border(1.dp, IptvBorderSoft, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Text(
-                    "${progress.stage} ${busyTitle.orEmpty()}".trim(),
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                androidx.compose.material3.LinearProgressIndicator(
-                    progress = {
-                        if (progress.totalBytes > 0) {
-                            (progress.doneBytes.toFloat() / progress.totalBytes).coerceIn(0f, 1f)
-                        } else {
-                            0f
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text(
-                    "${progress.doneBytes / 1024 / 1024} MB of ${progress.totalBytes / 1024 / 1024} MB",
-                    fontSize = 10.5.sp,
-                    color = IptvDim,
-                )
-            }
-        }
-
-        scanError?.let {
-            Text(it, fontSize = 11.5.sp, color = Color(0xFFFF8A9B), modifier = Modifier.padding(bottom = 8.dp))
-        }
-
-        if (recordings.isEmpty() && shared.isEmpty()) {
-            Column(
-                Modifier.fillMaxWidth().height(240.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(IptvPanel)
-                    .border(1.dp, IptvBorderSoft, RoundedCornerShape(14.dp)),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Icon(
-                    Icons.Filled.VideoLibrary,
-                    contentDescription = null,
-                    tint = IptvDim,
-                    modifier = Modifier.size(34.dp),
-                )
-                Spacer(Modifier.height(10.dp))
-                Text("No recordings yet.", fontSize = 12.5.sp, color = IptvMuted)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Use Record while watching a channel, or connect the TV's SMB share in Share & export.",
-                    fontSize = 11.sp,
-                    color = IptvDim,
-                )
-            }
-        } else {
-            LazyColumn(
-                Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 24.dp),
-            ) {
-                if (recordings.isNotEmpty()) {
-                    item { SectionHeader("On this computer") }
-                }
-                items(recordings, key = { it.toString() }) { path ->
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(IptvPanel)
-                            .border(1.dp, IptvBorderSoft, RoundedCornerShape(12.dp))
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Box(
-                            Modifier.size(42.dp).clip(RoundedCornerShape(10.dp))
-                                .background(Color(0xFF241621)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = IptvAccent, modifier = Modifier.size(20.dp))
-                        }
-                        Column(Modifier.weight(1f)) {
-                            Text(path.fileName.toString(), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                "${runCatching { path.toFile().length() / 1024 / 1024 }.getOrDefault(0L)} MB \u00B7 ${path.parent?.fileName}",
-                                fontSize = 11.sp,
-                                color = IptvDim,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        TextButton(onClick = { onPlay(path) }) { Text("Play", fontSize = 12.sp) }
-                        TextButton(onClick = { onExportLocal(path) }) { Text("Export MP4", fontSize = 12.sp) }
-                        TextButton(onClick = { onDelete(path) }) { Text("Delete", fontSize = 12.sp, color = IptvMuted) }
-                    }
-                }
-
-                if (smbConfigured) {
-                    item {
-                        SectionHeader(
-                            if (shared.isEmpty()) "On the SMB share - scanning $smbLabel"
-                            else "On the SMB share - ${shared.size} recording${if (shared.size == 1) "" else "s"}",
-                        )
-                    }
-                    if (shared.isEmpty()) {
-                        item {
-                            Text(
-                                if (scanning) "Reading the share..." else "No other recordings on the share yet.",
-                                fontSize = 11.5.sp,
-                                color = IptvDim,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
-                            )
-                        }
-                    }
-                    items(shared, key = { "shared:${it.id}" }) { rec ->
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(IptvPanel)
-                                .border(1.dp, IptvBorderSoft, RoundedCornerShape(12.dp))
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Box(
-                                Modifier.size(42.dp).clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0xFF1C2433)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = IptvAccent, modifier = Modifier.size(20.dp))
-                            }
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    (if (rec.isRecording) "\u25CF " else "") + rec.title,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    buildString {
-                                        if (rec.channelName.isNotBlank()) append(rec.channelName).append(" \u00B7 ")
-                                        append(rec.durationSec.toLong().let(::formatVodDuration))
-                                        append(" \u00B7 ").append(rec.sizeBytes / 1024 / 1024).append(" MB")
-                                        if (rec.isRecording) append(" \u00B7 recording now")
-                                    },
-                                    fontSize = 11.sp,
-                                    color = IptvDim,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            TextButton(onClick = { onPlayShared(rec) }) { Text("Play", fontSize = 12.sp) }
-                            if (!rec.isRecording) {
-                                TextButton(onClick = { action = rec to "combine" }) { Text("Combine", fontSize = 12.sp) }
-                                TextButton(onClick = { action = rec to "export" }) { Text("Export MP4", fontSize = 12.sp) }
-                                TextButton(onClick = { deleteShared = rec }) { Text("Delete", fontSize = 12.sp, color = IptvMuted) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    action?.let { (rec, kind) ->
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { action = null },
-            title = { Text(if (kind == "combine") "Combine recording" else "Export recording") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(rec.title, fontSize = 12.5.sp)
-                    Text(
-                        if (kind == "combine") "One MPEG-TS file, joined without re-encoding."
-                        else "Remux to MP4 with ffmpeg. No re-encoding, so the same quality.",
-                        fontSize = 11.5.sp,
-                        color = IptvDim,
-                    )
-                    TextButton(onClick = {
-                        action = null
-                        if (kind == "combine") onCombineShared(rec, true) else onExportShared(rec, true)
-                    }) { Text("Save to SMB share (Exports)") }
-                    TextButton(onClick = {
-                        action = null
-                        if (kind == "combine") onCombineShared(rec, false) else onExportShared(rec, false)
-                    }) { Text("Save on this computer") }
-                }
-            },
-            confirmButton = { TextButton(onClick = { action = null }) { Text("Cancel") } },
-        )
-    }
-    deleteShared?.let { rec ->
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { deleteShared = null },
-            title = { Text("Delete this recording?") },
-            text = { Text("\"${rec.title}\" will be removed from the share, for every device.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    deleteShared = null
-                    onDeleteShared(rec)
-                }) { Text("Delete") }
-            },
-            dismissButton = { TextButton(onClick = { deleteShared = null }) { Text("Cancel") } },
-        )
-    }
-}
-
-@Composable
-private fun SectionHeader(text: String) {
+internal fun SectionHeader(text: String) {
     Text(
         text,
         fontSize = 11.5.sp,
@@ -449,7 +285,7 @@ private fun SectionHeader(text: String) {
     )
 }
 
-private fun formatVodDuration(totalSeconds: Long): String {
+internal fun formatVodDuration(totalSeconds: Long): String {
     val seconds = totalSeconds.coerceAtLeast(0)
     val h = seconds / 3600
     val m = (seconds % 3600) / 60

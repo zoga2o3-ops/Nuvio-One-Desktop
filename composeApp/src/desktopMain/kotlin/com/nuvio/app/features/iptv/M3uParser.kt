@@ -138,6 +138,20 @@ object M3uParser {
      * "kid:key" pairs / JSON), manifest_type.
      */
     private fun drmFrom(props: Map<String, String>): DrmInfo? {
+        val manifestType = props["manifest_type"]?.lowercase()
+        // Newer Kodi form, legacy: drm_legacy=org.w3.clearkey|kid:key[,kid:key]
+        props["drm_legacy"]?.let { legacy ->
+            val scheme = legacy.substringBefore('|').lowercase()
+            val pairs = legacy.substringAfter('|', "").trim()
+            if (("clearkey" in scheme || "org.w3" in scheme) && pairs.isNotBlank()) {
+                return DrmInfo(scheme = "clearkey", license = pairs, manifestType = manifestType)
+            }
+        }
+        // Newer Kodi form: drm={"org.w3.clearkey":{"license":{"keyids":{"kid":"key"}}}}
+        props["drm"]?.takeIf { it.startsWith("{") }?.let { json ->
+            val pairs = clearKeyPairsFromJson(json) ?: return null
+            return DrmInfo(scheme = "clearkey", license = pairs, manifestType = manifestType)
+        }
         val type = (props["license_type"] ?: props["drm"])?.lowercase() ?: return null
         val scheme = when {
             "clearkey" in type || "org.w3" in type -> "clearkey"
@@ -167,6 +181,19 @@ object M3uParser {
             licenseHeaders = headers,
             manifestType = props["manifest_type"]?.lowercase()
         )
+    }
+
+    /** "kid:key,kid:key" from a ClearKey JSON value, or null when it isn't ClearKey (e.g. Widevine). */
+    private fun clearKeyPairsFromJson(json: String): String? {
+        return try {
+            val keyids = Json.parseToJsonElement(json).jsonObject["org.w3.clearkey"]?.jsonObject
+                ?.get("license")?.jsonObject?.get("keyids")?.jsonObject ?: return null
+            keyids.entries.joinToString(",") { (kid, key) ->
+                "${kid.trim().lowercase()}:${key.jsonPrimitive.content.trim().lowercase()}"
+            }.takeIf { it.isNotBlank() }
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private fun buildEntry(

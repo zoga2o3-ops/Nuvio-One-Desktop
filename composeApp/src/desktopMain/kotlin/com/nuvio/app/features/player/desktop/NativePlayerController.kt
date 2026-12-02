@@ -51,6 +51,7 @@ internal typealias NativePlayerCreate = (
     String,
     Int,
     Boolean,
+    Boolean,
     NativePlayerEventSink,
 ) -> Long
 
@@ -63,9 +64,9 @@ internal data class NativeAudioTrack(
 
 internal class NativePlayerController(
     private val host: NativePlayerHost,
-    private val nativeCreate: NativePlayerCreate = { hostViewPtr, source, headers, playWhenReady, positionMs, controlsUrl, decoder, rtx, sink ->
+    private val nativeCreate: NativePlayerCreate = { hostViewPtr, source, headers, playWhenReady, positionMs, controlsUrl, decoder, rtx, rtxHdr, sink ->
         NativePlayerBridge.ensureLoaded()
-        NativePlayerBridge.create(hostViewPtr, source, headers, playWhenReady, positionMs, controlsUrl, decoder, rtx, sink)
+        NativePlayerBridge.create(hostViewPtr, source, headers, playWhenReady, positionMs, controlsUrl, decoder, rtx, rtxHdr, sink)
     },
     private val nativeDispose: (Long) -> Unit = NativePlayerBridge::dispose,
     private val nativeSeekTo: (Long, Long) -> Unit = NativePlayerBridge::seekTo,
@@ -158,6 +159,7 @@ internal class NativePlayerController(
         initialPositionMs: Long,
         decoderPriority: Int,
         nvidiaRtxSuperResolutionEnabled: Boolean,
+        nvidiaRtxHdrEnabled: Boolean = false,
         onError: (String?) -> Unit,
     ) {
         val pending = PendingSource(
@@ -168,6 +170,7 @@ internal class NativePlayerController(
             initialPositionMs = initialPositionMs.coerceAtLeast(0L),
             decoderPriority = decoderPriority,
             nvidiaRtxSuperResolutionEnabled = nvidiaRtxSuperResolutionEnabled,
+            nvidiaRtxHdrEnabled = nvidiaRtxHdrEnabled,
             onError = onError,
         )
         var terminalFailure: String? = null
@@ -342,6 +345,7 @@ internal class NativePlayerController(
                         NativePlayerBridge.controlsPageUrl,
                         pending.decoderPriority,
                         pending.nvidiaRtxSuperResolutionEnabled,
+                        pending.nvidiaRtxHdrEnabled,
                         eventSink,
                     ).also { created ->
                         if (created == 0L) error("Native player did not return a handle.")
@@ -483,18 +487,6 @@ internal class NativePlayerController(
         val current = handle.takeIf { it != 0L } ?: return
         keepPlayingWhileBuffering = enabled
         NativePlayerBridge.setStringProperty(current, "cache-pause", if (enabled) "no" else "yes")
-    }
-
-    /**
-     * Records the stream mpv is playing right now to [path] (null stops). Uses the player's own
-     * provider connection, so a one-connection IPTV account can record while watching.
-     */
-    internal fun setStreamRecord(path: String?): Boolean {
-        val current = handle.takeIf { it != 0L } ?: return false
-        return runCatching {
-            NativePlayerBridge.setStringProperty(current, "stream-record", path.orEmpty())
-            true
-        }.getOrDefault(false)
     }
 
     @Synchronized
@@ -1199,6 +1191,7 @@ internal class NativePlayerController(
             initialPositionMs = pending.initialPositionMs,
             decoderPriority = pending.decoderPriority,
             nvidiaRtxSuperResolutionEnabled = pending.nvidiaRtxSuperResolutionEnabled,
+            nvidiaRtxHdrEnabled = pending.nvidiaRtxHdrEnabled,
             onError = pending.onError,
         )
     }
@@ -1493,6 +1486,7 @@ private data class PendingSource(
     val initialPositionMs: Long,
     val decoderPriority: Int,
     val nvidiaRtxSuperResolutionEnabled: Boolean,
+    val nvidiaRtxHdrEnabled: Boolean,
     val onError: (String?) -> Unit,
 )
 
@@ -1592,6 +1586,8 @@ private fun PlayerControlsState.toControlsJson(
         appendJsonField("hideControls", hideControls)
         append(',')
         appendJsonField("hideBackButton", hideBackButton)
+        append(',')
+        appendJsonField("isLiveStream", isLiveStream)
         append(',')
         appendJsonField("volumeLevel", volumeLevel)
         append(',')

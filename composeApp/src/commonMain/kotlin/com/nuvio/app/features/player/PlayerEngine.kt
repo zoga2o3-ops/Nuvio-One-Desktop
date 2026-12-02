@@ -134,6 +134,8 @@ data class PlayerControlsState(
     val hideControls: Boolean = false,
     /** Hides the top-right "close player" X (used where that X has nothing to close, such as music video). */
     val hideBackButton: Boolean = false,
+    /** A live TV channel: it has no title, so subtitle add-ons have nothing to fetch for it. */
+    val isLiveStream: Boolean = false,
     /** The title is anime; the desktop anime upscaler's "Anime only" setting uses it. */
     val isAnimeContent: Boolean = false,
     val title: String = "",

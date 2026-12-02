@@ -14,6 +14,18 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class IptvLoaderTest {
+    /**
+     * The loader also loads the guide sources saved on disk. Without this override a test would
+     * pick up the developer's real `%APPDATA%\Nuvio IPTV\guides.json` and fail on URLs that only
+     * exist on that machine.
+     */
+    private val isolatedStorage: java.nio.file.Path = Files.createTempDirectory("nuvio-iptv-storage-")
+        .also { System.setProperty("nuvio.iptv.storageDir", it.toString()) }
+
+    init {
+        require(Files.isDirectory(isolatedStorage))
+    }
+
     @Test
     fun loadsPlaylistAndMatchesXmltvGuide() = runBlocking {
         val dir = Files.createTempDirectory("nuvio-iptv-test-")
@@ -33,6 +45,90 @@ class IptvLoaderTest {
             assertEquals("TestAgent", channel.headers["User-Agent"])
             assertEquals("Live fixture", result.programs[channel.key]?.firstOrNull()?.title)
         } finally {
+            Files.list(dir).use { files -> files.forEach(Files::deleteIfExists) }
+            Files.deleteIfExists(dir)
+        }
+    }
+
+    // Guides can be managed on desktop the way the TV app allows: added, edited, enabled and
+    // removed here rather than only arriving through sync.
+
+    @Test
+    fun guideSourcesCanBeAddedEditedEnabledAndRemoved() {
+        val before = IptvGuideSourceStore.load()
+        try {
+            val id = IptvGuideSourceStore.add("My guide", "http://example.test/epg.xml")
+            val added = IptvGuideSourceStore.load().single { it.id == id }
+            assertEquals("My guide", added.name)
+            assertTrue(added.enabled)
+
+            IptvGuideSourceStore.setEnabled(id, false)
+            assertEquals(false, IptvGuideSourceStore.load().single { it.id == id }.enabled)
+
+            IptvGuideSourceStore.update(id, "Renamed", "http://example.test/other.xml")
+            val edited = IptvGuideSourceStore.load().single { it.id == id }
+            assertEquals("Renamed", edited.name)
+            assertEquals("http://example.test/other.xml", edited.url)
+
+            IptvGuideSourceStore.remove(id)
+            assertTrue(IptvGuideSourceStore.load().none { it.id == id })
+        } finally {
+            IptvGuideSourceStore.save(before)
+        }
+    }
+
+    /** A blank name takes the file name, so a guide added in a hurry is still recognisable. */
+    @Test
+    fun guideNameFallsBackToTheFileName() {
+        val before = IptvGuideSourceStore.load()
+        try {
+            val id = IptvGuideSourceStore.add("   ", "http://example.test/schedules/epg.xml.gz")
+            assertEquals("epg.xml.gz", IptvGuideSourceStore.load().single { it.id == id }.name)
+        } finally {
+            IptvGuideSourceStore.save(before)
+        }
+    }
+
+    @Test
+    fun guideNeedsALink() {
+        val before = IptvGuideSourceStore.load()
+        try {
+            val failed = runCatching { IptvGuideSourceStore.add("Bad", "not a link") }.isFailure
+            assertTrue(failed, "a guide without an http(s) or file: link should be rejected")
+            assertEquals(before, IptvGuideSourceStore.load())
+        } finally {
+            IptvGuideSourceStore.save(before)
+        }
+    }
+
+    /** A guide channel picked by hand wins over the channel's own tvg-id. */
+    @Test
+    fun manualGuideAssignmentBeatsAutomaticMatching() = runBlocking {
+        val dir = Files.createTempDirectory("nuvio-iptv-guide-")
+        val before = IptvGuideAssignmentStore.load()
+        try {
+            val guideFile = dir.resolve("guide.xml")
+            Files.writeString(guideFile, guideXml())
+            val playlistFile = dir.resolve("channels.m3u")
+            Files.writeString(playlistFile, playlist())
+            val source = IptvSource("test", "Test source", playlistFile.toUri().toString(), guideFile.toUri().toString())
+
+            // Automatic matching finds the channel through its tvg-id.
+            val automatic = IptvLoader.load(listOf(source))
+            val channel = automatic.channels.single()
+            assertEquals("Live fixture", automatic.programs[channel.key]?.single()?.title)
+
+            // Pointing it elsewhere takes effect, and NONE removes the listings entirely.
+            IptvGuideAssignmentStore.set(channel.key, IptvGuideAssignmentStore.NONE)
+            val cleared = IptvLoader.load(listOf(source))
+            assertEquals(emptyList(), cleared.programs[cleared.channels.single().key])
+
+            IptvGuideAssignmentStore.set(channel.key, null)
+            val restored = IptvLoader.load(listOf(source))
+            assertEquals("Live fixture", restored.programs[restored.channels.single().key]?.single()?.title)
+        } finally {
+            IptvGuideAssignmentStore.clear()
+            before.forEach { (key, id) -> IptvGuideAssignmentStore.set(key, id) }
             Files.list(dir).use { files -> files.forEach(Files::deleteIfExists) }
             Files.deleteIfExists(dir)
         }

@@ -1033,7 +1033,9 @@ internal object YouTubeEngine {
     /** Removes every signed-in YouTube account from this app. */
     suspend fun signOutAll() = withContext(Dispatchers.IO) {
         ensureInitialized()
-        manager.signInService.accounts.orEmpty().toList().forEach { manager.signInService.removeAccount(it) }
+        val accounts = manager.signInService.accounts.orEmpty().toList()
+        OneTubeDebugLog.line("signOutAll removing ${accounts.size} account(s)")
+        accounts.forEach { manager.signInService.removeAccount(it) }
     }
 
     private fun MediaGroup.toFeed(asChannels: Boolean = false): YouTubeFeed =

@@ -1,6 +1,8 @@
 ﻿package com.nuvio.app.features.iptv
 
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,6 +34,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -77,6 +80,8 @@ internal fun IptvSettingsDialog(
     onChange: (IptvSettings) -> Unit,
     onDismiss: () -> Unit,
     onManageSources: () -> Unit,
+    onRefreshPlaylists: (() -> Unit)? = null,
+    onRefreshGuide: (() -> Unit)? = null,
 ) {
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -113,6 +118,8 @@ internal fun IptvSettingsDialog(
                     channelsByGroup = channelsByGroup,
                     onChange = onChange,
                     onManageSources = onManageSources,
+                    onRefreshPlaylists = onRefreshPlaylists,
+                    onRefreshGuide = onRefreshGuide,
                     modifier = Modifier.weight(1f),
                 )
 
@@ -136,6 +143,8 @@ internal fun IptvSettingsContent(
     onChange: (IptvSettings) -> Unit,
     onManageSources: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    onRefreshPlaylists: (() -> Unit)? = null,
+    onRefreshGuide: (() -> Unit)? = null,
 ) {
     var tab by remember { mutableStateOf("setup") }
     Column(modifier) {
@@ -152,7 +161,15 @@ internal fun IptvSettingsContent(
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             when (tab) {
-                "setup" -> SetupTab(settings, groups, channelsByGroup, onChange, onManageSources)
+                "setup" -> SetupTab(
+                    settings,
+                    groups,
+                    channelsByGroup,
+                    onChange,
+                    onManageSources,
+                    onRefreshPlaylists,
+                    onRefreshGuide,
+                )
                 "guide" -> GuideTab(settings, onChange)
                 "playback" -> PlaybackTab(settings, onChange)
                 "parental" -> ParentalTab(settings, onChange)
@@ -322,6 +339,8 @@ private fun SetupTab(
     channelsByGroup: Map<String, List<LiveChannel>>,
     onChange: (IptvSettings) -> Unit,
     onManageSources: (() -> Unit)?,
+    onRefreshPlaylists: (() -> Unit)?,
+    onRefreshGuide: (() -> Unit)?,
 ) {
     var editingChannels by remember { mutableStateOf(false) }
     var editingGroups by remember { mutableStateOf(false) }
@@ -357,8 +376,8 @@ private fun SetupTab(
         settings.compactRows,
     ) { onChange(settings.copy(compactRows = it)) }
     ToggleRow(
-        "Show Favourites",
-        "A Favourites shortcut above the channels and group, with the channels you starred",
+        "Show Favorites",
+        "A Favorites shortcut above the channels and group, with the channels you starred",
         settings.showFavoritesGroup,
     ) { onChange(settings.copy(showFavoritesGroup = it)) }
     ToggleRow(
@@ -434,6 +453,23 @@ private fun SetupTab(
             "0" to "Only when I ask",
         ),
     ) { onChange(settings.copy(playlistRefreshHours = it.toIntOrNull() ?: 2)) }
+    if (onRefreshPlaylists != null || onRefreshGuide != null) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (onRefreshPlaylists != null) {
+                TextButton(onClick = onRefreshPlaylists) {
+                    Text("Refresh playlists", fontSize = 12.sp, color = IptvMuted)
+                }
+            }
+            if (onRefreshGuide != null) {
+                TextButton(onClick = onRefreshGuide) {
+                    Text("Refresh guide", fontSize = 12.sp, color = IptvMuted)
+                }
+            }
+        }
+    }
 
     SectionTitle("Sorting")
     ChoiceRow(
@@ -522,42 +558,6 @@ private fun SetupTab(
             }
         } else {
             Text("Open Live TV to manage sources", fontSize = 11.sp, color = IptvDim)
-        }
-    }
-
-    val importedSources = IptvSourceStore.load()
-    Column(
-        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        if (importedSources.isEmpty()) {
-            Text("No playlists imported yet.", fontSize = 11.sp, color = IptvDim)
-        } else {
-            Text(
-                "Imported playlists (${importedSources.size})",
-                fontSize = 10.5.sp,
-                color = IptvDim,
-            )
-            importedSources.forEach { source ->
-                Row(
-                    Modifier.fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(IptvPanel)
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(source.name, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            sourceTypeLabel(source),
-                            fontSize = 10.5.sp,
-                            color = IptvDim,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
         }
     }
 
@@ -849,18 +849,18 @@ private fun GroupOrderDialog(
 private fun GuideTab(settings: IptvSettings, onChange: (IptvSettings) -> Unit) {
     SectionTitle("Guide")
     ToggleRow(
-        "Show programme details",
-        "The description under each programme in the guide",
+        "Show program details",
+        "The description under each program in the guide",
         settings.showProgramDetails,
     ) { onChange(settings.copy(showProgramDetails = it)) }
     ToggleRow(
         "Show times in the guide",
-        "Each programme's start and end time under its title",
+        "Each program's start and end time under its title",
         settings.showProgramTimes,
     ) { onChange(settings.copy(showProgramTimes = it)) }
     ToggleRow(
         "Show the \"now\" line",
-        "The progress line marking where you are in the current programme",
+        "The progress line marking where you are in the current program",
         settings.showNowLine,
     ) { onChange(settings.copy(showNowLine = it)) }
     ToggleRow(
@@ -870,6 +870,7 @@ private fun GuideTab(settings: IptvSettings, onChange: (IptvSettings) -> Unit) {
     ) { onChange(settings.copy(use24HourClock = it)) }
 
     SectionTitle("Guide data")
+    GuideSourcesSection()
     ChoiceRow(
         title = "EPG offset",
         subtitle = "Shift guide times when your provider's clock is off",
@@ -878,16 +879,277 @@ private fun GuideTab(settings: IptvSettings, onChange: (IptvSettings) -> Unit) {
     ) { onChange(settings.copy(epgOffsetMinutes = it.toIntOrNull() ?: 0)) }
     ChoiceRow(
         title = "Past hours",
-        subtitle = "How far back the guide keeps programmes",
+        subtitle = "How far back the guide keeps programs",
         value = "${settings.epgPastHours} h",
         choices = pastHourChoices.map { it.toString() to "$it hours" },
     ) { onChange(settings.copy(epgPastHours = it.toIntOrNull() ?: 24)) }
     ChoiceRow(
         title = "Future days",
-        subtitle = "How far ahead the guide lists programmes",
+        subtitle = "How far ahead the guide lists programs",
         value = "${settings.epgFutureDays} d",
         choices = futureDayChoices.map { it.toString() to "$it days" },
     ) { onChange(settings.copy(epgFutureDays = it.toIntOrNull() ?: 1)) }
+    CountryGuidesSection(settings, onChange)
+}
+
+/**
+ * Country guides from our guide database. A channel with no guide of its own is filled in from the
+ * guide of its own country, when that country is downloaded here. Desktop only.
+ */
+@Composable
+private fun CountryGuidesSection(settings: IptvSettings, onChange: (IptvSettings) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var countries by remember { mutableStateOf(IptvCountryGuideSync.cachedIndex()) }
+    var status by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    SectionTitle("Country guides")
+    Text(
+        "Fills in the guide for channels that have none of their own, from channels in the same country. Desktop only.",
+        fontSize = 11.sp,
+        color = IptvDim,
+        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+    )
+    if (countries.isEmpty()) {
+        Text(
+            "No country list yet. Press Check for guides.",
+            fontSize = 11.sp,
+            color = IptvDim,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+        )
+    }
+    countries.forEach { country ->
+        ToggleRow(
+            "${country.name} (${country.code.uppercase()})",
+            "${country.channels} channels · ${country.programmes} programmes · " +
+                "%.2f MB".format(country.bytes / 1_048_576.0),
+            country.code in settings.countryGuideCountries,
+        ) { on ->
+            val next = if (on) settings.countryGuideCountries + country.code else settings.countryGuideCountries - country.code
+            onChange(settings.copy(countryGuideCountries = next.distinct()))
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            status ?: if (settings.countryGuideCountries.isEmpty()) "No countries selected." else
+                "${settings.countryGuideCountries.size} selected. Downloads when Live TV loads.",
+            fontSize = 11.sp,
+            color = IptvDim,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(
+            enabled = !busy,
+            onClick = {
+                busy = true
+                status = "Checking…"
+                scope.launch {
+                    val problem = IptvCountryGuideSync.sync(settings.countryGuideCountries.toSet(), refreshList = true)
+                    countries = IptvCountryGuideSync.cachedIndex()
+                    status = problem?.let { "Could not update: $it" } ?: "Guides are up to date."
+                    busy = false
+                }
+            },
+        ) {
+            Text("Check for guides", fontSize = 12.sp, color = IptvMuted)
+        }
+    }
+}
+
+/**
+ * XMLTV guides beyond the ones a playlist carries: add, edit, enable or remove them, like the TV
+ * app's "TV Guides (EPG)". A playlist's own guide still loads by itself.
+ */
+@Composable
+private fun GuideSourcesSection() {
+    var guides by remember { mutableStateOf(IptvGuideSourceStore.load()) }
+    var editing by remember { mutableStateOf<IptvGuideSource?>(null) }
+    var adding by remember { mutableStateOf(false) }
+    var removing by remember { mutableStateOf<IptvGuideSource?>(null) }
+
+    if (guides.isEmpty()) {
+        Text(
+            "No extra guides. Playlists with a guide link bring their own.",
+            fontSize = 11.sp,
+            color = IptvDim,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+    guides.forEach { guide ->
+        Row(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { editing = guide }
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(guide.name, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    guide.url,
+                    fontSize = 11.sp,
+                    color = IptvDim,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Switch(
+                checked = guide.enabled,
+                onCheckedChange = { enabled ->
+                    IptvGuideSourceStore.setEnabled(guide.id, enabled)
+                    guides = IptvGuideSourceStore.load()
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = IptvAccent,
+                    uncheckedThumbColor = Color(0xFF8A8A99),
+                    uncheckedTrackColor = Color(0xFF2A2A35),
+                    uncheckedBorderColor = Color.Transparent,
+                ),
+            )
+        }
+    }
+
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable { adding = true }
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Add a guide", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Text(
+                "An XMLTV link ending in .xml or .xml.gz",
+                fontSize = 11.sp,
+                color = IptvDim,
+            )
+        }
+        Text("Add", fontSize = 12.sp, color = IptvAccent)
+    }
+
+    if (adding || editing != null) {
+        GuideEditorDialog(
+            guide = editing,
+            onDismiss = { adding = false; editing = null },
+            onSave = { name, url, previous ->
+                if (previous == null) IptvGuideSourceStore.add(name, url)
+                else IptvGuideSourceStore.update(previous.id, name, url)
+                guides = IptvGuideSourceStore.load()
+                adding = false
+                editing = null
+            },
+            onDelete = editing?.let { guide ->
+                { removing = guide; editing = null }
+            },
+        )
+    }
+
+    removing?.let { guide ->
+        Dialog(onDismissRequest = { removing = null }) {
+            Column(
+                Modifier.width(400.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(IptvPanel)
+                    .border(1.dp, IptvBorderSoft, RoundedCornerShape(14.dp))
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("Remove ${guide.name}?", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "Channels using this guide go back to their playlist's own guide.",
+                    fontSize = 12.sp,
+                    color = IptvMuted,
+                )
+                Row {
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = { removing = null }) {
+                        Text("Cancel", fontSize = 12.sp, color = IptvMuted)
+                    }
+                    TextButton(
+                        onClick = {
+                            IptvGuideSourceStore.remove(guide.id)
+                            guides = IptvGuideSourceStore.load()
+                            removing = null
+                        },
+                    ) { Text("Remove", fontSize = 12.sp, color = IptvLive) }
+                }
+            }
+        }
+    }
+}
+
+/** Add or edit one XMLTV guide. [guide] is null when adding. */
+@Composable
+private fun GuideEditorDialog(
+    guide: IptvGuideSource?,
+    onDismiss: () -> Unit,
+    onSave: (name: String, url: String, previous: IptvGuideSource?) -> Unit,
+    onDelete: (() -> Unit)?,
+) {
+    var name by remember(guide?.id) { mutableStateOf(guide?.name.orEmpty()) }
+    var url by remember(guide?.id) { mutableStateOf(guide?.url.orEmpty()) }
+    var error by remember(guide?.id) { mutableStateOf<String?>(null) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            Modifier.width(430.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(IptvPanel)
+                .border(1.dp, IptvBorderSoft, RoundedCornerShape(14.dp))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                if (guide == null) "Add a guide" else "Edit guide",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Name", fontSize = 11.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = url,
+                onValueChange = { url = it; error = null },
+                label = { Text("XMLTV link", fontSize = 11.sp) },
+                placeholder = { Text("http://…/epg.xml.gz", fontSize = 11.sp) },
+                singleLine = true,
+                isError = error != null,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            error?.let { Text(it, fontSize = 11.sp, color = IptvLive) }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete) {
+                        Text("Remove", fontSize = 12.sp, color = IptvLive)
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onDismiss) { Text("Cancel", fontSize = 12.sp, color = IptvMuted) }
+                TextButton(
+                    onClick = {
+                        if (url.isBlank()) {
+                            error = "A guide needs a link"
+                        } else if (!url.trim().startsWith("http") && !url.trim().startsWith("file:")) {
+                            error = "Use an http(s) link or a file: path"
+                        } else {
+                            onSave(name, url, guide)
+                        }
+                    },
+                ) { Text("Save", fontSize = 12.sp, color = IptvAccent) }
+            }
+        }
+    }
 }
 
 @Composable
@@ -899,6 +1161,11 @@ private fun PlaybackTab(settings: IptvSettings, onChange: (IptvSettings) -> Unit
         value = aspectChoices.firstOrNull { it.first == settings.aspectMode }?.second ?: "Fit",
         choices = aspectChoices,
     ) { onChange(settings.copy(aspectMode = it)) }
+    ToggleRow(
+        "Open channels full screen",
+        "Go full screen when a channel starts playing",
+        settings.openChannelsFullScreen,
+    ) { onChange(settings.copy(openChannelsFullScreen = it)) }
 
     SectionTitle("Streaming")
     ToggleRow(
@@ -1155,7 +1422,7 @@ private fun SyncTab() {
     Text(
         "Keep your playlists (with their logins), guides, hidden groups, group order and display " +
             "settings the same on this computer and your Nuvio TVs, along with Music's Liked Songs " +
-            "and playlists. Channel favourites and channel order sync between computers; TVs keep their own.",
+            "and playlists. Channel favorites and channel order sync between computers; TVs keep their own.",
         fontSize = 11.5.sp,
         color = IptvDim,
         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -1379,14 +1646,4 @@ internal fun LiveTvCloudPromptHost() {
             }
         }
     }
-}
-
-private fun sourceTypeLabel(source: IptvSource): String {
-    val kind = when (source.kind.lowercase()) {
-        "xtream" -> "Xtream"
-        "stalker" -> "Stalker"
-        else -> "M3U"
-    }
-    val host = source.url.substringAfter("://").substringBefore('/').ifBlank { source.url }
-    return "$kind · $host"
 }

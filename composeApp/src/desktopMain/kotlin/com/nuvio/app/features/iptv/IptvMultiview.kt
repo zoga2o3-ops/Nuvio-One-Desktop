@@ -101,7 +101,7 @@ internal fun LiveMultiview(
             ChannelSearch(
                 channels = channels,
                 onPick = { channel ->
-                    onChoose(slot, PlaybackTarget(channel.url, channel.headers, channel.name))
+                    onChoose(slot, PlaybackTarget(channel.url, playbackHeaders(channel.headers, channel.drm), channel.name))
                     pickingFor = null
                 },
                 onCancel = { pickingFor = null },

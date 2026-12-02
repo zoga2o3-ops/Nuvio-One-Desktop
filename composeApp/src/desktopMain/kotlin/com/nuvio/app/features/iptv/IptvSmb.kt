@@ -6,6 +6,8 @@ import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URLEncoder
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
 import jcifs.CIFSContext
@@ -43,10 +45,12 @@ internal data class IptvSmbConfig(
         get() {
             val cleanHost = host.trim().removePrefix("smb://").trimEnd('/')
             val hostPart = if (port in 1..65535 && port != 445) "$cleanHost:$port" else cleanHost
+            // Not URL-encoded: jcifs escapes the path itself, and pre-encoding a name with a space
+            // produces a path that matches nothing on the server.
             return buildString {
-                append("smb://").append(hostPart).append('/').append(encode(share.trim('/'))).append('/')
+                append("smb://").append(hostPart).append('/').append(share.trim('/')).append('/')
                 val parts = folder.trim('/').split('/').filter { it.isNotBlank() }
-                if (parts.isNotEmpty()) append(parts.joinToString("/") { encode(it) }).append('/')
+                if (parts.isNotEmpty()) append(parts.joinToString("/")).append('/')
             }
         }
 
@@ -110,8 +114,10 @@ internal object IptvSmbClient {
             val props = Properties().apply {
                 setProperty("jcifs.smb.client.enableSMB2", "true")
                 setProperty("jcifs.smb.client.disableSMB1", "true")
-                setProperty("jcifs.smb.client.signingPreferred", "false")
-                setProperty("jcifs.smb.client.signingEnforced", "false")
+                // Ask for signing when the server offers it instead of refusing it: Windows 11
+                // runs with RequireSecuritySignature on, and a client that will not sign is
+                // rejected outright.
+                setProperty("jcifs.smb.client.signingPreferred", "true")
                 setProperty("jcifs.smb.client.ipcSigningEnforced", "false")
                 setProperty("jcifs.smb.useRawNTLM", "true")
                 setProperty("jcifs.smb.client.responseTimeout", "30000")
@@ -133,8 +139,21 @@ internal object IptvSmbClient {
         return if (clean.isEmpty()) base else SmbFile(base, clean)
     }
 
+    /**
+     * Makes sure the destination folder exists.
+     *
+     * `mkdirs()` must never run on the share root: with a blank Folder field the URL is already
+     * `smb://host/share/`, and Windows refuses to create a share root that exists, which jcifs
+     * reports as "Invalid operation for workgroups, servers, or shares".
+     */
+    private fun ensureFolder(config: IptvSmbConfig) {
+        if (config.folder.trim('/').isEmpty()) return
+        file(config, "").mkdirs()
+    }
+
     fun test(config: IptvSmbConfig): Result<Long> = runCatching {
         val dir = file(config, "")
+        ensureFolder(config)
         if (!dir.exists()) error("The share or folder wasn't found")
         val probe = file(config, ".nuvio-write-test-${System.nanoTime()}.tmp")
         try {
@@ -216,26 +235,43 @@ internal object IptvSmbClient {
     fun randomAccess(config: IptvSmbConfig, relative: String): SmbRandomAccessFile? =
         runCatching { file(config, relative).openRandomAccess("r") }.getOrNull()
 
+    /** Writes a small file, creating its folder. Used for the `info.json`/playlist of a recording. */
+    fun writeText(config: IptvSmbConfig, relative: String, text: String): Boolean = runCatching {
+        val stream = openOutputStream(config, relative) ?: return@runCatching false
+        stream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+        true
+    }.getOrDefault(false)
+
+    /** Copies a local file up to the share, creating its folder. */
+    fun copyUp(config: IptvSmbConfig, relative: String, source: Path): Long {
+        val stream = openOutputStream(config, relative) ?: error("Couldn't write $relative on the share")
+        stream.use { output -> return Files.copy(source, output) }
+    }
+
     fun deleteRecursively(config: IptvSmbConfig, relative: String): Boolean {
         val clean = relative.trim('/')
         if (clean.isEmpty()) return false
         return runCatching {
-            val root = SmbFile(
-                config.baseUrl + clean.split('/').joinToString("/") { IptvSmbConfig.encode(it) } + "/",
-                context(config),
-            )
-            if (!root.exists()) return@runCatching true
-            fun delete(resource: SmbFile): Boolean {
-                var success = true
-                if (runCatching { resource.isDirectory }.getOrDefault(false)) {
-                    runCatching { resource.listFiles() }.getOrDefault(emptyArray())
-                        .forEach { child -> if (!delete(child)) success = false }
-                }
-                if (!runCatching { resource.delete(); true }.getOrDefault(false)) success = false
-                return success
+            // The path goes to jcifs unencoded: it escapes the URL itself, so pre-encoding turns
+            // "Family Matters 2026-11-30" into a name no file has, and the delete silently misses.
+            val root = file(config, clean)
+            if (!exists(config, clean)) return@runCatching true
+            // A folder on Windows needs its contents gone before it can be removed. Each child is
+            // deleted through its own URL: `listFiles()` returns names without the trailing slash,
+            // and rejoining one by name produces "<folder><child>" — a path that matches nothing.
+            val children = runCatching { root.listFiles() }.getOrDefault(emptyArray())
+            children.forEach { child ->
+                val deleted = runCatching { child.delete(); true }.getOrDefault(false)
+                if (!deleted) IptvRecorderLog.line("share delete failed: ${child.name}")
             }
-            delete(root)
-        }.getOrDefault(false)
+            val folderDeleted = runCatching { root.delete(); true }.getOrDefault(false)
+            if (!folderDeleted) IptvRecorderLog.line("share delete failed: $clean")
+            // Report what actually happened rather than what the calls returned.
+            !exists(config, clean)
+        }.getOrElse {
+            IptvRecorderLog.line("share delete failed for $clean: ${it.javaClass.simpleName}: ${it.message}")
+            false
+        }
     }
 }
 
@@ -282,7 +318,14 @@ internal data class SharedRecording(
     }
 }
 
-/** Reads recordings made by the TV or phone from the share (both folder layouts). */
+/**
+ * Reads recordings stored as folders on the share (both the TV's root layout and the phone's
+ * `recordings/` one).
+ *
+ * A recording made here appears twice on purpose: once under "on this computer" (the local file)
+ * and once here (the copy other devices see). That is what shows the upload worked; hiding the
+ * share copy made a successful publish look like a failure.
+ */
 internal object IptvSharedRecordings {
     fun scan(config: IptvSmbConfig): List<SharedRecording> =
         listOf("", "recordings").flatMap { root ->
@@ -295,5 +338,5 @@ internal object IptvSharedRecordings {
                 val info = IptvSmbClient.readText(config, "$shareDir/info.json") ?: return@mapNotNull null
                 SharedRecording.parse(info, id, shareDir)
             }
-        }.distinctBy { it.id }.sortedByDescending { it.startedAtMs }
+        }.distinctBy { it.shareDir }.sortedByDescending { it.startedAtMs }
 }

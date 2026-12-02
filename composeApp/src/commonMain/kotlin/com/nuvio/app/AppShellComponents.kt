@@ -77,6 +77,7 @@ import com.nuvio.app.features.cloud.CloudLibraryItem
 import com.nuvio.app.features.home.HomeCatalogSection
 import com.nuvio.app.features.home.HomeScreen
 import com.nuvio.app.features.home.MetaPreview
+import com.nuvio.app.features.home.OneTubeParentMetaType
 import com.nuvio.app.features.library.LibraryItem
 import com.nuvio.app.features.library.LibraryScreen
 import com.nuvio.app.features.library.LibrarySection
@@ -611,6 +612,10 @@ internal fun TabletFloatingTopBar(
 
 internal fun ContinueWatchingItem.isCloudLibraryContinueWatchingItem(): Boolean =
     parentMetaType.equals(CloudLibraryContentType, ignoreCase = true)
+
+/** A card on Home's OneTube row. Its Remove hides it from that row and nothing else. */
+internal fun ContinueWatchingItem.isOneTubeCard(): Boolean =
+    parentMetaType.equals(OneTubeParentMetaType, ignoreCase = true)
 
 @Composable
 private fun TabletTopPillItem(

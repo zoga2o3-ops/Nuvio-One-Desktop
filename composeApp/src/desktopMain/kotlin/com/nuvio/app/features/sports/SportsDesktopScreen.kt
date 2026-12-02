@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -81,9 +82,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.nuvio.app.core.ui.LocalNuvioPlatformDensity
+import com.nuvio.app.core.ui.NuvioDesktopVerticalScrollbar
 import com.nuvio.app.core.ui.CoverNativeVideo
 import com.nuvio.app.core.ui.isFullscreenActionActive
 import com.nuvio.app.features.iptv.EpgProgram
+import com.nuvio.app.features.iptv.IptvAddonChannels
 import com.nuvio.app.features.iptv.IptvSession
 import com.nuvio.app.features.iptv.LiveMultiview
 import com.nuvio.app.features.iptv.PlaybackTarget
@@ -141,6 +144,18 @@ internal fun SportsDesktopScreen(
     }
     val iptvChannels = IptvSession.guide.channels
     val iptvPrograms = IptvSession.guide.programs
+    // Games the installed sports addons list now, found without adding them as Live TV sources.
+    var addonGameChannels by remember { mutableStateOf<List<LiveChannel>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            addonGameChannels = runCatching { SportsAddonGames.channels() }.getOrDefault(addonGameChannels)
+            delay(SportsAddonGames.REFRESH_MS)
+        }
+    }
+    // What the game matching looks through: the Live TV channels plus the addon games.
+    val gameChannels = remember(iptvChannels, addonGameChannels) {
+        (iptvChannels + addonGameChannels).distinctBy { it.key }
+    }
     var inlineChannel by remember { mutableStateOf<LiveChannel?>(null) }
     // Multiview: four tiles, one per slot; an empty slot is a tile still waiting for a channel.
     var multiview by remember { mutableStateOf<List<PlaybackTarget?>?>(null) }
@@ -190,6 +205,16 @@ internal fun SportsDesktopScreen(
     var listingsDate by remember { mutableStateOf(LocalDate.now()) }
     var listings by remember { mutableStateOf<List<SportsTvListing>>(emptyList()) }
     var listingsLoading by remember { mutableStateOf(false) }
+    var reminders by remember { mutableStateOf(SportsSettings.reminders()) }
+    var channelFixEvent by remember { mutableStateOf<SportsEvent?>(null) }
+    var recordEvent by remember { mutableStateOf<SportsEvent?>(null) }
+    var dueReminder by remember { mutableStateOf<SportsReminder?>(null) }
+    var armedSwitch by remember { mutableStateOf<Pair<SportsEvent, LiveChannel>?>(null) }
+    var switchCountdown by remember { mutableStateOf<Pair<SportsEvent, LiveChannel>?>(null) }
+    val handledReminderIds = remember { mutableSetOf<String>() }
+    val handledSwitchIds = remember { mutableSetOf<String>() }
+
+    LaunchedEffect(Unit) { SportsDvrScheduler.start() }
 
     fun refreshHub() {
         scope.launch {
@@ -250,7 +275,7 @@ internal fun SportsDesktopScreen(
         if (current.isLive) {
             inlineChannel = matchSportsChannels(
                 event = current,
-                channels = iptvChannels,
+                channels = gameChannels,
                 programs = iptvPrograms,
                 now = System.currentTimeMillis(),
                 limit = 1,
@@ -296,7 +321,7 @@ internal fun SportsDesktopScreen(
     fun playGame(event: SportsEvent) {
         val channel = matchSportsChannels(
             event = event,
-            channels = iptvChannels,
+            channels = gameChannels,
             programs = iptvPrograms,
             now = System.currentTimeMillis(),
             limit = 1,
@@ -304,7 +329,7 @@ internal fun SportsDesktopScreen(
         if (channel != null) {
             inlineChannel = channel
         } else {
-            onWatch(bestSportsWatchQuery(event, iptvChannels, iptvPrograms))
+            onWatch(bestSportsWatchQuery(event, gameChannels, iptvPrograms))
         }
     }
 
@@ -501,8 +526,21 @@ internal fun SportsDesktopScreen(
                         data = eventData,
                         loading = eventLoading,
                         hideScores = hideScores,
+                        channels = iptvChannels,
                         inlineChannel = inlineChannel,
                         hideVideo = showSettings,
+                        reminder = eventData?.event?.let { current -> reminders.firstOrNull { it.eventId == current.id } },
+                        recordingRequest = eventData?.event?.let { SportsDvrScheduler.requestFor(it.id) },
+                        isRecording = eventData?.event?.let { SportsDvrScheduler.activeEventId == it.id && com.nuvio.app.features.iptv.IptvRecorder.recording } == true,
+                        recordingMessage = SportsDvrScheduler.message,
+                        remindersAutoSwitch = SportsSettings.remindersAutoSwitch(),
+                        onToggleReminder = { current -> reminders = SportsSettings.toggleReminder(current) },
+                        onToggleAutoSwitch = { current, enabled ->
+                            reminders = SportsSettings.setReminderAutoSwitch(current, enabled)
+                        },
+                        onFixChannel = { channelFixEvent = it },
+                        onRecord = { recordEvent = it },
+                        onCancelRecord = { SportsDvrScheduler.cancel(it.id) },
                         onPlayGame = ::playGame,
                         onBack = {
                             mode = when {
@@ -527,8 +565,8 @@ internal fun SportsDesktopScreen(
         }
     }
 
-    // The video windows sit above Compose, so they hide while the settings dialog is open over them.
-    CoverNativeVideo(covering = showSettings)
+    // The video windows sit above Compose, so they hide while a dialog is open over them.
+    CoverNativeVideo(covering = showSettings || channelFixEvent != null || recordEvent != null)
     if (showSettings) {
         SportsSettingsDialog(
             hideScores = hideScores,
@@ -552,6 +590,139 @@ internal fun SportsDesktopScreen(
             onDismiss = {
                 showSettings = false
                 refreshHub()
+            },
+        )
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(15_000)
+            val now = System.currentTimeMillis()
+            val knownEvents = (dayEvents + weekEvents + listOfNotNull(eventData?.event)).distinctBy { it.id }
+            reminders.firstOrNull { reminder ->
+                reminder.eventId !in handledReminderIds && now >= reminder.startMs - 15 * 60_000L &&
+                    now < reminder.startMs + 10 * 60_000L
+            }?.let { reminder ->
+                handledReminderIds += reminder.eventId
+                dueReminder = reminder
+            }
+            reminders.firstOrNull { reminder ->
+                val event = knownEvents.firstOrNull { it.id == reminder.eventId }
+                val auto = reminder.autoSwitch ?: SportsSettings.remindersAutoSwitch()
+                auto && event != null && reminder.eventId !in handledSwitchIds &&
+                    now >= reminder.startMs - 70_000L && now < reminder.startMs
+            }?.let { reminder ->
+                val event = knownEvents.firstOrNull { it.id == reminder.eventId } ?: return@let
+                val manuallyPickedKey = SportsSettings.pickedChannel(event.id)
+                val channel = manuallyPickedKey?.let { key -> gameChannels.firstOrNull { it.key == key } }
+                if (channel != null) {
+                    handledSwitchIds += reminder.eventId
+                    armedSwitch = event to channel
+                    if (dueReminder?.eventId == reminder.eventId) dueReminder = null
+                }
+            }
+            val expired = reminders.filter { it.startMs < now - 3 * 60 * 60_000L }
+            if (expired.isNotEmpty()) {
+                reminders = reminders - expired.toSet()
+                SportsSettings.saveReminders(reminders)
+            }
+        }
+    }
+
+    LaunchedEffect(armedSwitch) {
+        val armed = armedSwitch ?: return@LaunchedEffect
+        val switchAt = maxOf(armed.first.startEpochMs ?: System.currentTimeMillis(), System.currentTimeMillis() + 10_000L)
+        delay((switchAt - 10_000L - System.currentTimeMillis()).coerceAtLeast(0L))
+        if (armedSwitch != armed) return@LaunchedEffect
+        switchCountdown = armed
+        delay(10_000L)
+        if (switchCountdown == armed) {
+            inlineChannel = armed.second
+            reminders = reminders.filterNot { it.eventId == armed.first.id }
+            SportsSettings.saveReminders(reminders)
+            switchCountdown = null
+            armedSwitch = null
+        }
+    }
+    channelFixEvent?.let { event ->
+        FixSportsChannelDialog(
+            event = event,
+            channels = gameChannels,
+            matches = matchSportsChannels(event, gameChannels, iptvPrograms),
+            onPickForGame = { key ->
+                SportsSettings.pickChannel(event.id, key)
+                channelFixEvent = null
+            },
+            onPickForTeam = { teamId, key ->
+                SportsSettings.setTeamChannel(teamId, key)
+                channelFixEvent = null
+            },
+            onPickForLeague = { leagueId, key ->
+                SportsSettings.setLeagueChannel(leagueId, key)
+                channelFixEvent = null
+            },
+            onBlock = { key -> SportsSettings.blockChannel(event.id, key) },
+            onUnblock = { key -> SportsSettings.unblockChannel(event.id, key) },
+            onDismiss = { channelFixEvent = null },
+        )
+    }
+    recordEvent?.let { event ->
+        SportsRecordDialog(
+            event = event,
+            channels = matchSportsChannels(event, gameChannels, iptvPrograms) + gameChannels,
+            onSchedule = { channel, minutes -> SportsDvrScheduler.schedule(event, channel, minutes) },
+            onDismiss = { recordEvent = null },
+        )
+    }
+    dueReminder?.let { reminder ->
+        val event = (dayEvents + weekEvents + listOfNotNull(eventData?.event)).firstOrNull { it.id == reminder.eventId }
+        AlertDialog(
+            onDismissRequest = { dueReminder = null },
+            title = { Text("Game reminder") },
+            text = { Text("${reminder.title} is starting soon.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    dueReminder = null
+                    if (event != null) openEvent(event.id)
+                }) { Text("Open game") }
+            },
+            dismissButton = {
+                Row {
+                    if (event != null) TextButton(onClick = {
+                        matchSportsChannels(event, gameChannels, iptvPrograms).firstOrNull()?.let { inlineChannel = it }
+                        dueReminder = null
+                    }) { Text("Watch") }
+                    TextButton(onClick = { dueReminder = null }) { Text("Dismiss") }
+                }
+            },
+        )
+    }
+    switchCountdown?.let { (event, channel) ->
+        AlertDialog(
+            onDismissRequest = {
+                reminders = reminders.filterNot { it.eventId == event.id }
+                SportsSettings.saveReminders(reminders)
+                switchCountdown = null
+                armedSwitch = null
+            },
+            title = { Text("Switching to the game") },
+            text = { Text("${event.title} starts soon. Switching to ${channel.name} in a few seconds.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    inlineChannel = channel
+                    reminders = reminders.filterNot { it.eventId == event.id }
+                    SportsSettings.saveReminders(reminders)
+                    switchCountdown = null
+                    armedSwitch = null
+                }) { Text("Switch now") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    reminders = reminders.filterNot { it.eventId == event.id }
+                    SportsSettings.saveReminders(reminders)
+                    switchCountdown = null
+                    armedSwitch = null
+                }) { Text("Cancel") }
             },
         )
     }
@@ -688,6 +859,7 @@ private fun SportsTopBar(
         ) {
             listOf(
                 "my" to "\u2605  My Sports",
+                "live" to "●  Live Now${if (liveCount > 0) " · $liveCount" else ""}",
                 "all" to "\u25A6  All Events" + if (liveCount > 0) " · $liveCount live" else "",
                 "tables" to "\uD83C\uDFC6  Tables",
                 "networks" to "\uD83D\uDCE1  League Networks",
@@ -765,10 +937,11 @@ private fun HubPane(
         return (home != null && home in pinNames) || (away != null && away in pinNames)
     }
     val now = rememberNow()
-    val scoped = if (chip == "my") {
-        events.filter(::matchesPins)
-    } else {
-        events
+    val eventsListState = rememberLazyListState()
+    val scoped = when (chip) {
+        "my" -> events.filter(::matchesPins)
+        "live" -> events.filter { it.isLive }
+        else -> events
     }
     val live = scoped.filter { it.isLive }
     val upcoming = scoped.filter { !it.isLive && !it.isFinished }
@@ -829,8 +1002,15 @@ private fun HubPane(
         }
 
         Spacer(Modifier.height(6.dp))
-        Row(Modifier.weight(1f).fillMaxWidth()) {
-            Column(Modifier.weight(1f).fillMaxHeight()) {
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            // Give the watch panel more room on maximized/high-resolution windows,
+            // but keep it proportional so it cannot overwhelm smaller displays.
+            val sidePanelWidth = (maxWidth * 0.28f)
+                .coerceIn(300.dp, 680.dp)
+                .coerceAtMost(maxWidth * 0.40f)
+            Row(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+            Column(Modifier.fillMaxSize().padding(end = 10.dp)) {
                 if (errors.isNotEmpty()) {
                     Text(
                         errors.first(),
@@ -844,10 +1024,14 @@ private fun HubPane(
                         CircularProgressIndicator(color = SportsAccent, strokeWidth = 2.dp)
                     }
                 }
-                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
+                LazyColumn(
+                    state = eventsListState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 16.dp),
+                ) {
                     if (live.isNotEmpty()) {
                         item { SectionHeader("LIVE NOW", "${live.size}", live = true) }
-                        item { EventGrid(live, hideScores, now,
+                        item { EventGrid(live, hideScores, now, channels, programs,
                             onWatch = { ev -> onPlayGame(ev) },
                             onOpen = onOpenEvent,
                         ) }
@@ -875,14 +1059,14 @@ private fun HubPane(
                     }
                     if (dayIndex == 0 && week.isNotEmpty()) {
                         item { SectionHeader("THIS WEEK", "${week.size}") }
-                        item { EventGrid(week, hideScores, now,
+                        item { EventGrid(week, hideScores, now, channels, programs,
                             onWatch = { ev -> onPlayGame(ev) },
                             onOpen = onOpenEvent,
                         ) }
                     }
                     if (finished.isNotEmpty()) {
                         item { SectionHeader(if (dayIndex == 0) "FINISHED" else "RESULTS", "${finished.size}") }
-                        item { EventGrid(finished, hideScores, now,
+                        item { EventGrid(finished, hideScores, now, channels, programs,
                             onWatch = { ev -> onPlayGame(ev) },
                             onOpen = onOpenEvent,
                         ) }
@@ -914,10 +1098,16 @@ private fun HubPane(
                     }
                 }
             }
+            NuvioDesktopVerticalScrollbar(
+                state = eventsListState,
+                modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(vertical = 4.dp),
+            )
+            }
 
             if (videoWindow) {
                 Spacer(Modifier.width(18.dp))
                 SportsSidePanel(
+                    modifier = Modifier.width(sidePanelWidth).fillMaxHeight(),
                     spotlight = spotlight,
                     live = live,
                     channels = channels,
@@ -933,9 +1123,11 @@ private fun HubPane(
         }
     }
 }
+}
 
 @Composable
 private fun SportsSidePanel(
+    modifier: Modifier = Modifier,
     spotlight: SportsEvent?,
     live: List<SportsEvent>,
     channels: List<LiveChannel>,
@@ -951,7 +1143,7 @@ private fun SportsSidePanel(
     val matched = remember(spotlight?.id, channels, programs, now / 30_000L) {
         spotlight?.let { matchSportsChannels(it, channels, programs, now) }.orEmpty()
     }
-    Column(Modifier.width(360.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Box(
             Modifier.fillMaxWidth().aspectRatio(16f / 9f)
                 .clip(RoundedCornerShape(14.dp))
@@ -1159,9 +1351,18 @@ private fun SportsInlinePlayer(channel: LiveChannel, modifier: Modifier = Modifi
         onDispose { controller.dispose() }
     }
 
-    LaunchedEffect(controller, channel.url) {
+    // An addon channel has no link until it is opened: ask its addon for the stream first.
+    var streamUrl by remember(channel.key) { mutableStateOf(channel.url) }
+    LaunchedEffect(channel.key) {
+        if (streamUrl.isBlank()) {
+            streamUrl = runCatching { IptvAddonChannels.resolveStreamUrl(channel) }.getOrNull().orEmpty()
+        }
+    }
+
+    LaunchedEffect(controller, streamUrl) {
+        if (streamUrl.isBlank()) return@LaunchedEffect
         controller.attach(
-            sourceUrl = channel.url,
+            sourceUrl = streamUrl,
             sourceHeaders = channel.headers,
             sourceAudioUrl = null,
             playWhenReady = true,
@@ -1286,12 +1487,12 @@ private fun TeamSearchResults(
                             contentDescription = null,
                             tint = SportsDim,
                             modifier = Modifier.size(18.dp),
-                        )
-                    }
+                    )
                 }
             }
         }
     }
+}
 }
 
 @Composable
@@ -1388,11 +1589,14 @@ private fun EventGrid(
     events: List<SportsEvent>,
     hideScores: Boolean,
     now: Long,
+    channels: List<LiveChannel>,
+    programs: Map<String, List<EpgProgram>>,
     onWatch: (SportsEvent) -> Unit,
     onOpen: (String) -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val columns = if (maxWidth < 1300.dp) 2 else 3
+        val columns = (maxWidth / 420.dp).toInt().coerceIn(2, 4)
+        val cardWidth = ((maxWidth - 10.dp * (columns - 1)) / columns).coerceAtMost(520.dp)
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             events.chunked(columns).forEach { row ->
                 Row(
@@ -1404,12 +1608,12 @@ private fun EventGrid(
                             event = event,
                             hideScores = hideScores,
                             now = now,
-                            modifier = Modifier.weight(1f),
+                            hasChannelMatch = !event.isLive || matchSportsChannels(event, channels, programs, now).isNotEmpty(),
+                            modifier = Modifier.width(cardWidth),
                             onWatch = { onWatch(event) },
                             onClick = { onOpen(event.id) },
                         )
                     }
-                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }
@@ -1422,6 +1626,7 @@ private fun GameCard(
     event: SportsEvent,
     hideScores: Boolean,
     now: Long,
+    hasChannelMatch: Boolean = true,
     modifier: Modifier = Modifier,
     onWatch: () -> Unit,
     onClick: () -> Unit,
@@ -1430,7 +1635,7 @@ private fun GameCard(
     val awayColor = sportsTeamColor(event.awayTeam.orEmpty(), event.awayColor, event.awayAltColor)
     val showScore = !hideScores && (event.isLive || event.isFinished)
     Column(
-        modifier.height(100.dp)
+        modifier.height(if (event.isLive && !hasChannelMatch) 124.dp else 100.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(SportsPanel)
             .border(
@@ -1465,6 +1670,17 @@ private fun GameCard(
                 )
             }
             GameStatus(event, hideScores, now, onWatch, Modifier.width(104.dp).fillMaxHeight())
+        }
+        if (event.isLive && !hasChannelMatch) {
+            Text(
+                "No Live TV channel matched",
+                modifier = Modifier.fillMaxWidth().background(Color(0xFF301820)).padding(horizontal = 10.dp, vertical = 4.dp),
+                color = Color(0xFFFFA1AE),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -1702,18 +1918,20 @@ private fun UpcomingGrid(
     hideScores: Boolean,
     onOpen: (String) -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        events.chunked(2).forEach { row ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                row.forEach { event ->
-                    UpcomingRow(
-                        event = event,
-                        hideScores = hideScores,
-                        modifier = Modifier.weight(1f),
-                        onClick = { onOpen(event.id) },
-                    )
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val cardWidth = ((maxWidth - 8.dp) / 2).coerceAtMost(560.dp)
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            events.chunked(2).forEach { row ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { event ->
+                        UpcomingRow(
+                            event = event,
+                            hideScores = hideScores,
+                            modifier = Modifier.width(cardWidth),
+                            onClick = { onOpen(event.id) },
+                        )
+                    }
                 }
-                repeat(2 - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
     }
@@ -2345,12 +2563,226 @@ private fun TeamPane(
 /* -------------------------------------------------------------------- event */
 
 @Composable
+private fun EventGameActions(
+    event: SportsEvent?,
+    channels: List<LiveChannel>,
+    reminder: SportsReminder?,
+    recordingRequest: SportsRecordRequest?,
+    isRecording: Boolean,
+    remindersAutoSwitch: Boolean,
+    onToggleReminder: (SportsEvent) -> Unit,
+    onToggleAutoSwitch: (SportsEvent, Boolean) -> Unit,
+    onFixChannel: (SportsEvent) -> Unit,
+    onRecord: (SportsEvent) -> Unit,
+    onCancelRecord: (SportsEvent) -> Unit,
+) {
+    val current = event ?: return
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (!current.isLive && !current.isFinished && current.startEpochMs != null) {
+            TextButton(onClick = { onToggleReminder(current) }) {
+                Text(if (reminder != null) "🔔 Reminder set" else "🔔 Remind me")
+            }
+            if (reminder != null) {
+                val auto = reminder.autoSwitch ?: remindersAutoSwitch
+                TextButton(onClick = { onToggleAutoSwitch(current, !auto) }) {
+                    Text(if (auto) "⏩ Auto-switch on" else "⏩ Auto-switch")
+                }
+            }
+        }
+        if (!current.isFinished && current.startEpochMs != null && channels.isNotEmpty()) {
+            TextButton(onClick = {
+                if (recordingRequest != null || isRecording) onCancelRecord(current) else onRecord(current)
+            }) {
+                Text(if (recordingRequest != null || isRecording) "● Recording set" else "● Record")
+            }
+        }
+        TextButton(onClick = { onFixChannel(current) }) {
+            Text(if (matchSportsChannels(current, channels).isEmpty()) "Pick a channel" else "Fix channel")
+        }
+    }
+}
+
+@Composable
+private fun SportsRecordDialog(
+    event: SportsEvent,
+    channels: List<LiveChannel>,
+    onSchedule: (LiveChannel, Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val choices = remember(channels) { channels.distinctBy { it.key }.take(20) }
+    var selectedKey by remember(event.id) {
+        mutableStateOf(
+            SportsSettings.pickedChannel(event.id)
+                ?: SportsSettings.teamChannel(event.homeTeamId)
+                ?: SportsSettings.teamChannel(event.awayTeamId)
+                ?: SportsSettings.leagueChannel(event.leagueId)
+                ?: choices.firstOrNull()?.key,
+        )
+    }
+    var minutes by remember(event.id) { mutableStateOf(180) }
+    val selected = choices.firstOrNull { it.key == selectedKey }
+    val start = event.startEpochMs ?: System.currentTimeMillis()
+    val startsAt = if (event.isLive) System.currentTimeMillis() else
+        (start - maxOf(5, com.nuvio.app.features.iptv.IptvSettingsStore.load().recordPreMinutes) * 60_000L)
+            .coerceAtLeast(System.currentTimeMillis())
+    val hls = selected?.url?.substringBefore('?')?.endsWith(".m3u8", ignoreCase = true) == true
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Record ${event.title}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Choose a channel and recording length. The app must stay open at the scheduled time; desktop recording needs a direct stream URL (not HLS).", color = SportsMuted)
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 230.dp)) {
+                    items(choices, key = { it.key }) { channel ->
+                        TextButton(onClick = { selectedKey = channel.key }, modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                (if (channel.key == selectedKey) "✓  " else "") + channel.name + " · " + channel.group,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { minutes = (minutes - 30).coerceAtLeast(60) }) { Text("− 30 min") }
+                    Text("${minutes / 60}h ${minutes % 60}m")
+                    TextButton(onClick = { minutes = (minutes + 30).coerceAtMost(360) }) { Text("+ 30 min") }
+                }
+                Text(
+                    if (hls) "This channel uses HLS and can't be recorded by the desktop DVR."
+                    else if (event.isLive) "Starts now · stops after the selected length (plus Live TV padding)."
+                    else "Starts at ${eventTimeFormatter.format(Instant.ofEpochMilli(startsAt).atZone(ZoneId.systemDefault()))} · stops after the selected length (plus Live TV padding).",
+                    color = if (hls) SportsLive else SportsMuted,
+                    fontSize = 11.sp,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { selected?.let { onSchedule(it, minutes) }; onDismiss() },
+                enabled = selected != null && !hls,
+            ) { Text(if (event.isLive) "Record" else "Schedule recording") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun FixSportsChannelDialog(
+    event: SportsEvent,
+    channels: List<LiveChannel>,
+    matches: List<LiveChannel>,
+    onPickForGame: (String) -> Unit,
+    onPickForTeam: (String, String) -> Unit,
+    onPickForLeague: (String, String) -> Unit,
+    onBlock: (String) -> Unit,
+    onUnblock: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember(event.id) { mutableStateOf("") }
+    var selectedKey by remember(event.id) { mutableStateOf(SportsSettings.pickedChannel(event.id)) }
+    val blockedKeys = remember(event.id) { androidx.compose.runtime.mutableStateListOf<String>().apply {
+        addAll(SportsSettings.blockedChannels(event.id))
+    } }
+    val visible = remember(channels, matches, query) {
+        val q = query.trim()
+        if (q.isBlank()) {
+            // Default: only the channels that actually carry this game. Everything else
+            // is reachable by typing in the search box.
+            matches.distinctBy { it.key }
+        } else {
+            (matches + channels).distinctBy { it.key }
+                .filter { it.name.contains(q, ignoreCase = true) || it.group.contains(q, ignoreCase = true) }
+        }
+    }
+    val selected = visible.firstOrNull { it.key == selectedKey } ?: channels.firstOrNull { it.key == selectedKey }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Fix channel") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Choose the right channel, or block a wrong match for this game.", color = SportsMuted)
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    label = { Text("Search channels") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (query.isBlank() && matches.isEmpty()) {
+                    Text(
+                        "No channels were found for this game. Search above to pick one.",
+                        color = SportsMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 280.dp)) {
+                    items(visible, key = { it.key }) { channel ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = { selectedKey = channel.key }, modifier = Modifier.weight(1f)) {
+                                Text(
+                                    (if (selectedKey == channel.key) "✓  " else "") + channel.name +
+                                        channel.group.takeIf(String::isNotBlank)?.let { " · $it" }.orEmpty(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            when {
+                                channel.key in blockedKeys -> TextButton(onClick = {
+                                    onUnblock(channel.key)
+                                    blockedKeys.remove(channel.key)
+                                }) { Text("Allow again") }
+                                channel in matches -> TextButton(onClick = {
+                                    onBlock(channel.key)
+                                    blockedKeys.add(channel.key)
+                                }) { Text("Not this") }
+                            }
+                        }
+                    }
+                }
+                selected?.let { channel ->
+                    Text("Use ${channel.name} for:", fontWeight = FontWeight.SemiBold)
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = { onPickForGame(channel.key) }) { Text("This game") }
+                        event.homeTeamId?.let { id ->
+                            TextButton(onClick = { onPickForTeam(id, channel.key) }) { Text("${event.homeTeam ?: "Home"} games") }
+                        }
+                        event.awayTeamId?.let { id ->
+                            TextButton(onClick = { onPickForTeam(id, channel.key) }) { Text("${event.awayTeam ?: "Away"} games") }
+                        }
+                        event.leagueId?.let { id ->
+                            TextButton(onClick = { onPickForLeague(id, channel.key) }) { Text("League") }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
+    )
+}
+
+@Composable
 private fun EventPane(
     data: EventPageData?,
     loading: Boolean,
     hideScores: Boolean,
+    channels: List<LiveChannel>,
     inlineChannel: LiveChannel?,
     hideVideo: Boolean,
+    reminder: SportsReminder?,
+    recordingRequest: SportsRecordRequest?,
+    isRecording: Boolean,
+    recordingMessage: String?,
+    remindersAutoSwitch: Boolean,
+    onToggleReminder: (SportsEvent) -> Unit,
+    onToggleAutoSwitch: (SportsEvent, Boolean) -> Unit,
+    onFixChannel: (SportsEvent) -> Unit,
+    onRecord: (SportsEvent) -> Unit,
+    onCancelRecord: (SportsEvent) -> Unit,
     onPlayGame: (SportsEvent) -> Unit,
     onBack: () -> Unit,
     onOpenTeam: (String) -> Unit,
@@ -2372,6 +2804,9 @@ private fun EventPane(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 EventTopRow(event, loading, onBack) { event?.let(onPlayGame) }
+                EventGameActions(event, channels, reminder, recordingRequest, isRecording, remindersAutoSwitch,
+                    onToggleReminder, onToggleAutoSwitch, onFixChannel, onRecord, onCancelRecord)
+                recordingMessage?.let { Text(it, color = SportsMuted, fontSize = 11.sp) }
                 EventVideoPanel(
                     event,
                     inlineChannel,
@@ -2428,6 +2863,9 @@ private fun EventPane(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 EventTopRow(event, loading, onBack) { event?.let(onPlayGame) }
+                EventGameActions(event, channels, reminder, recordingRequest, isRecording, remindersAutoSwitch,
+                    onToggleReminder, onToggleAutoSwitch, onFixChannel, onRecord, onCancelRecord)
+                recordingMessage?.let { Text(it, color = SportsMuted, fontSize = 11.sp) }
                 EventVideoPanel(event, inlineChannel, hideVideo, onPlayGame)
                 EventScoreCard(event, hideScores, homeColor, awayColor, onOpenTeam)
                 if (data != null) {

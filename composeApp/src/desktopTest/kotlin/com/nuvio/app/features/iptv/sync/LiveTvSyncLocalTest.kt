@@ -154,6 +154,37 @@ class LiveTvSyncLocalTest {
         assertFalse(LiveTvSyncLocal.collapseDuplicates(), "nothing left to collapse")
     }
 
+    /**
+     * A playlist read from a file only exists on the computer that added it. Sending its path
+     * would put an unusable entry on every other device, and a rejected payload is worse than a
+     * missing playlist, so it stays here.
+     */
+    @Test
+    fun aPlaylistFromALocalFileIsNotSentToOtherDevices() {
+        LiveTvSyncLocal.importFromSync(tvCopy())
+        val localFile = com.nuvio.app.features.iptv.IptvSource(
+            id = "file1",
+            name = "From a file",
+            url = "file:///C:/Users/someone/playlist.m3u",
+        )
+        IptvSourceStore.save(IptvSourceStore.load() + localFile)
+
+        val copy = LiveTvSyncLocal.exportForSync()
+        val sent = LiveTvMerge.readSources((copy["playlists"] as JsonObject).str("v"))
+        assertFalse("file1" in sent, "a local file path must not be shared")
+        assertTrue("pl1" in sent && "pl2" in sent, "the real playlists are still shared")
+
+        // A file path arriving from elsewhere is skipped rather than added as a broken playlist.
+        val incoming = LiveTvMerge.parse(
+            """{"playlists":{"t":"str","v":${quote(
+                """[{"id":"tvfile","name":"TV file","url":"file:\/\/\/sdcard\/list.m3u","enabled":true,""" +
+                    """"xtreamServer":"","xtreamUsername":"","xtreamPassword":""}]""",
+            )}}}""",
+        )!!
+        LiveTvSyncLocal.importFromSync(incoming)
+        assertTrue(IptvSourceStore.load().none { it.id == "tvfile" })
+    }
+
     @Test
     fun desktopOnlySettingsTravelBetweenDesktops() {
         LiveTvSyncLocal.importFromSync(tvCopy())

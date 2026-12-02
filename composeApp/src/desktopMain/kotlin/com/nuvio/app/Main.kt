@@ -32,6 +32,7 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import androidx.compose.ui.unit.dp
 import com.nuvio.app.core.deeplink.handleAppUrl
+import com.nuvio.app.core.deeplink.buildMetaDeepLinkUrl
 import com.nuvio.app.core.diagnostics.DebugReportHost
 import com.nuvio.app.core.diagnostics.DesktopDebugReport
 import com.nuvio.app.core.diagnostics.SentryInitializer
@@ -42,11 +43,20 @@ import com.nuvio.app.core.ui.ProvideDesktopWindowInsets
 import com.nuvio.app.features.discordrpc.DiscordPresenceManager
 import com.nuvio.app.features.iptv.IptvDesktopScreen
 import com.nuvio.app.features.iptv.IptvLoadingPill
+import com.nuvio.app.features.iptv.CalendarDesktopScreen
+import com.nuvio.app.features.iptv.IptvCalendarPlan
+import com.nuvio.app.features.iptv.IptvCalendarPlans
+import com.nuvio.app.features.iptv.IptvCalendarStore
+import com.nuvio.app.features.iptv.IptvSession
+import com.nuvio.app.features.iptv.buildIptvCalendarDays
+import com.nuvio.app.features.iptv.fromNow
 import com.nuvio.app.features.sports.SportsDesktopScreen
 import com.nuvio.app.features.youtube.MusicDesktopScreen
 import com.nuvio.app.features.youtube.MusicPlaybackQueue
 import com.nuvio.app.features.youtube.MusicPlayerHost
 import com.nuvio.app.features.youtube.YouTubeDesktopScreen
+import com.nuvio.app.features.youtube.YouTubeVideoItem
+import com.nuvio.app.features.home.HomeYouTubeContinueWatchingItem
 import com.nuvio.app.features.p2p.P2pStreamingEngine
 import com.nuvio.app.features.plugins.configureDesktopQuickJsLibrary
 import com.nuvio.app.features.player.PlatformPlayerSurface
@@ -125,6 +135,8 @@ fun main(args: Array<String>) {
         }
         var activeSection by remember { mutableStateOf<DesktopSection?>(requestedSection) }
         var iptvSearchRequest by remember { mutableStateOf<String?>(null) }
+        var iptvFavoriteChannelRequest by remember { mutableStateOf<String?>(null) }
+        var youtubeInitialVideo by remember { mutableStateOf<YouTubeVideoItem?>(null) }
         val desktopTextSize by ThemeSettingsRepository.desktopTextSize.collectAsState()
 
         // Do not parse the Live TV cache during app startup. The 29 MB gzipped
@@ -330,12 +342,31 @@ fun main(args: Array<String>) {
                                     active = activeSection,
                                     open = { activeSection = it },
                                     close = { activeSection = null },
+                                    openYouTubeVideo = { item: HomeYouTubeContinueWatchingItem ->
+                                        youtubeInitialVideo = YouTubeVideoItem(
+                                            videoId = item.videoId,
+                                            title = item.title,
+                                            author = item.author,
+                                            thumbnailUrl = item.thumbnailUrl,
+                                            durationMs = item.durationMs,
+                                            isLive = false,
+                                            startTimeSeconds = (item.positionMs / 1_000L).toInt(),
+                                            percentWatched = (item.progressFraction * 100).toInt(),
+                                        )
+                                        activeSection = DesktopSection.YOUTUBE
+                                    },
+                                    playLiveTvFavorite = { channelKey ->
+                                        iptvFavoriteChannelRequest = channelKey
+                                        activeSection = DesktopSection.LIVE_TV
+                                    },
                                     content = { section ->
                                         when (section) {
                                             DesktopSection.LIVE_TV ->
                                                 IptvDesktopScreen(
                                                     onBack = { activeSection = null },
                                                     initialSearch = iptvSearchRequest,
+                                                    favoriteChannelRequest = iptvFavoriteChannelRequest,
+                                                    onFavoriteChannelHandled = { iptvFavoriteChannelRequest = null },
                                                 )
                                             DesktopSection.SPORTS ->
                                                 SportsDesktopScreen(
@@ -346,7 +377,50 @@ fun main(args: Array<String>) {
                                                     },
                                                 )
                                             DesktopSection.YOUTUBE ->
-                                                YouTubeDesktopScreen(onBack = { activeSection = null })
+                                                YouTubeDesktopScreen(
+                                                    onBack = { activeSection = null },
+                                                    initialVideo = youtubeInitialVideo,
+                                                    onInitialVideoHandled = { youtubeInitialVideo = null },
+                                                )
+                                            DesktopSection.CALENDAR -> {
+                                                val guide = IptvSession.guide
+                                                CalendarDesktopScreen(
+                                                    onBack = { activeSection = null },
+                                                    guideDays = buildIptvCalendarDays(
+                                                        guide = guide,
+                                                        nowMs = System.currentTimeMillis(),
+                                                    ).fromNow(System.currentTimeMillis()),
+                                                    reminderIds = IptvCalendarPlans.reminderIds,
+                                                    recordingIds = IptvCalendarPlans.recordingIds,
+                                                    onPlayAiring = { entry ->
+                                                        iptvSearchRequest = entry.title
+                                                        activeSection = DesktopSection.LIVE_TV
+                                                    },
+                                                    onToggleReminder = { entry ->
+                                                        IptvCalendarPlans.toggle(
+                                                            entry = entry,
+                                                            kind = IptvCalendarPlan.REMIND,
+                                                            channel = guide.channels.firstOrNull { it.key == entry.channelKey },
+                                                        )
+                                                    },
+                                                    onToggleRecord = { entry ->
+                                                        IptvCalendarPlans.toggle(
+                                                            entry = entry,
+                                                            kind = IptvCalendarPlan.RECORD,
+                                                            channel = guide.channels.firstOrNull { it.key == entry.channelKey },
+                                                        )
+                                                    },
+                                                    onOpenTitle = { item ->
+                                                        handleAppUrl(
+                                                            buildMetaDeepLinkUrl(
+                                                                type = item.contentType,
+                                                                id = item.contentId,
+                                                            ),
+                                                        )
+                                                        activeSection = null
+                                                    },
+                                                )
+                                            }
                                             DesktopSection.MUSIC -> {
                                                 // Render Music at the same scale as the full player /
                                                 // queue (MusicPlayerHost below): platform density plus

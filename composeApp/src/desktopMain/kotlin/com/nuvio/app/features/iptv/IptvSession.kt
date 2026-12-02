@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
@@ -40,6 +41,8 @@ internal object IptvSession {
     private var guideWindowKey: String? = null
     /** Bumped when the sources change; a load that started before that reloads when it ends. */
     @Volatile private var sourcesVersion = 0
+    /** The load in progress, so a change of sources can stop it. */
+    private var loadJob: Job? = null
 
     val hasData: Boolean get() = lastLoadedAt > 0L
 
@@ -51,7 +54,6 @@ internal object IptvSession {
         sources: List<IptvSource>,
         maxAgeMs: Long = DEFAULT_MAX_AGE_MS,
     ) {
-        StalkerLinks.configure(sources)
         if (sources.isEmpty()) {
             clear()
             return
@@ -63,7 +65,7 @@ internal object IptvSession {
             return
         }
         loading = true
-        scope.launch {
+        loadJob = scope.launch {
             val cached = IptvGuideCache.load(sources, window.key)
             if (cached != null) {
                 guide = cached.guide
@@ -81,7 +83,6 @@ internal object IptvSession {
     }
 
     fun refresh(sources: List<IptvSource>) {
-        StalkerLinks.configure(sources)
         if (sources.isEmpty()) {
             clear()
             return
@@ -89,7 +90,7 @@ internal object IptvSession {
         if (loading) return
         val window = guideWindow()
         loading = true
-        scope.launch {
+        loadJob = scope.launch {
             loadNetwork(sources, window)
         }
     }
@@ -101,19 +102,19 @@ internal object IptvSession {
             val previous = guide
             val loaded = IptvLoader.load(
                 sources,
-                onProgress = { progress = it },
+                onProgress = { if (sourcesVersion == startedAt) progress = it },
                 onPlaylistsReady = { partial ->
-                    guide = partial
-                    loadCount += 1
+                    // A load that started before the sources changed (an account switch) must not show its list.
+                    if (sourcesVersion == startedAt) {
+                        guide = partial
+                        loadCount += 1
+                    }
                 },
                 guideFromMs = window.fromMs,
                 guideUntilMs = window.untilMs,
             )
-            com.nuvio.app.features.youtube.OneTubeDebugLog.line(
-                "iptv-load sources=${sources.size} channels=${loaded.channels.size} " +
-                    "movies=${loaded.movies.size} errors=${loaded.errors.size} " +
-                    "firstError=${loaded.errors.firstOrNull() ?: "none"}",
-            )
+            // The sources changed while this was loading: these channels belong to the old sources.
+            if (sourcesVersion != startedAt) return
             val loadedAt = System.currentTimeMillis()
             val keepPrevious = previous.channels.isNotEmpty() &&
                 loaded.errors.isNotEmpty() &&
@@ -136,11 +137,29 @@ internal object IptvSession {
             loading = false
             progress = null
         } finally {
-            loading = false
-            progress = null
+            if (sourcesVersion == startedAt) {
+                loading = false
+                progress = null
+            } else {
+                // The sources changed while this was loading: a newer load owns the state now.
+                refresh(IptvSourceStore.load())
+            }
         }
-        // Sources added or removed while this was loading: load what's there now.
-        if (sourcesVersion != startedAt) refresh(IptvSourceStore.load())
+    }
+
+    /**
+     * Keeps a series' episodes in the guide, so opening it again does not re-download them.
+     * Held in memory only: episodes are refetched on the next refresh.
+     */
+    fun addEpisodes(seriesKey: String, episodes: List<VodEpisode>) {
+        if (episodes.isEmpty()) return
+        val movies = guide.movies
+        val index = movies.indexOfFirst { it.key == seriesKey }
+        if (index < 0) return
+        val updated = movies.toMutableList()
+        updated[index] = updated[index].copy(episodes = episodes)
+        guide = guide.copy(movies = IptvXtreamVod.trimEpisodeCache(updated))
+        loadCount += 1
     }
 
     /**
@@ -160,6 +179,14 @@ internal object IptvSession {
     /** Sources changed: drop the in-memory and on-disk cache. */
     fun invalidate() {
         sourcesVersion++
+        // The load in progress is for the old sources: stop it, so the new sources load at once.
+        loadJob?.cancel()
+        loadJob = null
+        loading = false
+        progress = null
+        // The shown list belongs to the old sources: clear it now, so a switch never leaves it on screen.
+        guide = IptvGuide()
+        loadCount += 1
         lastLoadedAt = 0L
         guideWindowKey = null
         IptvGuideCache.clear()

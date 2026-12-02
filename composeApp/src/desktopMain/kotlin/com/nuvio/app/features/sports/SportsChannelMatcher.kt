@@ -19,6 +19,12 @@ internal fun matchSportsChannels(
     limit: Int = 4,
 ): List<LiveChannel> {
     if (channels.isEmpty()) return emptyList()
+    val blocked = channels.filter { SportsSettings.isBlocked(event.id, it.key) }.mapTo(HashSet()) { it.key }
+    val pickedKey = SportsSettings.pickedChannel(event.id)
+        ?: SportsSettings.teamChannel(event.homeTeamId)
+        ?: SportsSettings.teamChannel(event.awayTeamId)
+        ?: SportsSettings.leagueChannel(event.leagueId)
+    val picked = pickedKey?.let { key -> channels.firstOrNull { it.key == key } }
     val teamTerms = listOfNotNull(event.homeTeam, event.awayTeam)
         .flatMap { teamTerms(it) }
         .distinct()
@@ -27,7 +33,7 @@ internal fun matchSportsChannels(
     val regionTags = SportsChannelRegions.firstOrNull { it.first == SportsSettings.channelRegion() }?.second.orEmpty()
     val otherTags = SportsChannelRegions.flatMap { it.second }.toSet() - regionTags.toSet()
 
-    return channels.mapNotNull { channel ->
+    val automatic = channels.asSequence().filterNot { it.key in blocked || it.key == picked?.key }.mapNotNull { channel ->
         val channelHaystack = normalise("${channel.name} ${channel.group}")
         // The EPG only describes what is on now: only trust it for a live game.
         val epgHaystack = if (event.isLive) {
@@ -61,6 +67,8 @@ internal fun matchSportsChannels(
         .sortedWith(compareByDescending<Pair<LiveChannel, Int>> { it.second }.thenBy { it.first.number })
         .map { it.first }
         .take(limit)
+        .toList()
+    return listOfNotNull(picked).plus(automatic).take(limit)
 }
 
 private val teamStopWords = setOf(

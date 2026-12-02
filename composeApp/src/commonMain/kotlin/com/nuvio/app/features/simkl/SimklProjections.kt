@@ -402,7 +402,9 @@ internal fun SimklPlaybackSession.toWatchProgressEntry(
     libraryEntries: List<SimklLibraryEntry> = emptyList()
 ): WatchProgressEntry? {
     val media = media ?: return null
-    val parentId = media.canonicalContentId() ?: return null
+    val parentId = libraryEntries.sameSimklItem(mediaType, media)?.media?.canonicalContentId()
+        ?: media.canonicalContentId()
+        ?: return null
     val isAnimeMovie = mediaType == SimklMediaType.ANIME && (
         type == "movie" ||
         libraryEntries.any { entry ->
@@ -463,6 +465,21 @@ internal fun SimklPlaybackSession.toWatchProgressEntry(
             ?: "simkl-playback:$parentId:${season ?: -1}:${episodeNumber ?: -1}",
     )
 }
+
+private fun List<SimklLibraryEntry>.sameSimklItem(
+    mediaType: SimklMediaType,
+    media: SimklMedia,
+): SimklLibraryEntry? {
+    val simklId = media.ids.simklIdValue() ?: return null
+    return filter { entry -> entry.media?.ids?.simklIdValue() == simklId }
+        .maxWithOrNull(
+            compareBy<SimklLibraryEntry> { entry -> entry.watchedEpisodeCount() }
+                .thenBy { entry -> entry.mediaType == mediaType },
+        )
+}
+
+private fun SimklLibraryEntry.watchedEpisodeCount(): Int =
+    seasons.sumOf { season -> season.episodes.count { episode -> episode.watchedAt != null } }
 
 internal fun SimklMedia.simklTrackingProviderItemId(): String? =
     ids.simklIdValue()?.toLongOrNull()?.takeIf { it > 0L }?.let { id -> "simkl:$id" }
@@ -614,6 +631,11 @@ private data class SimklAnimeVideoIdParts(
     val id: Long,
     val episodeNumber: Int?,
 )
+
+internal fun SimklSyncSnapshot.resolveAnimeVideoCanonicalContentId(videoId: String): String? {
+    val parsed = parseSimklAnimeVideoId(videoId) ?: return null
+    return resolveCanonicalContentId("${parsed.prefix}:${parsed.id}")
+}
 
 private fun parseSimklAnimeVideoId(videoId: String): SimklAnimeVideoIdParts? {
     val trimmed = videoId.trim()

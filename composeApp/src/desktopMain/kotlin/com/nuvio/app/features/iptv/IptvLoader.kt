@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.BufferedInputStream
 import java.io.FilterInputStream
 import java.io.IOException
@@ -25,11 +26,19 @@ import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.GZIPInputStream
-import kotlinx.serialization.json.jsonPrimitive
 
 internal object IptvLoader {
     private const val MAX_REDIRECTS = 8
-    private const val MAX_VOD_ITEMS = 20_000
+
+    /**
+     * Titles read from one source before the rest are dropped.
+     *
+     * This used to be 20,000 applied to *all* sources together, which is why a provider with 63,000
+     * titles showed "20k" here: everything past the budget was discarded silently, and because
+     * sources download concurrently and share one counter, which titles survived was a race.
+     * It is a per-source ceiling now, and high enough not to be reached by a real catalogue.
+     */
+    private const val MAX_VOD_ITEMS = 500_000
     private const val PLAYLIST_WEIGHT = 0.75f
     private const val EMIT_INTERVAL_MS = 120L
     private const val CONNECT_TIMEOUT_MS = 30_000
@@ -50,7 +59,6 @@ internal object IptvLoader {
         val movies: List<VodItem>,
         val epgUrls: List<String>,
         val errors: List<String>,
-        val programs: Map<String, List<EpgProgram>> = emptyMap(),
     )
 
     suspend fun load(
@@ -70,7 +78,6 @@ internal object IptvLoader {
         val results = arrayOfNulls<SourceResult>(sourceCount)
         val previews = arrayOfNulls<List<LiveChannel>>(sourceCount)
         val fractions = FloatArray(sourceCount)
-        val vodBudget = java.util.concurrent.atomic.AtomicInteger(MAX_VOD_ITEMS)
 
         fun countsLocked(): Pair<Int, Int> {
             var ch = 0
@@ -200,7 +207,7 @@ internal object IptvLoader {
             orderedSources.mapIndexed { index, source ->
                 async(Dispatchers.IO) {
                     sourceGate.withPermit {
-                        val result = loadSource(source, index, vodBudget) { within ->
+                        val result = loadSource(source, index) { within ->
                             synchronized(lock) { fractions[index] = within }
                             reportPlaylists("${source.name} · ${index + 1} of $sourceCount")
                         }
@@ -230,9 +237,6 @@ internal object IptvLoader {
             val jobs = synchronized(guideJobs) { guideJobs.entries.toList() }
             val epgById = LinkedHashMap<String, List<EpgProgram>>()
             val idsByName = LinkedHashMap<String, String>()
-            results.forEach { r ->
-                r?.programs?.forEach { (id, programs) -> epgById[id] = programs }
-            }
             jobs.forEachIndexed { index, (_, job) ->
                 onProgress(
                     IptvLoadProgress(
@@ -253,11 +257,53 @@ internal object IptvLoader {
                     }
                     .onFailure { e -> errors += "Guide ${index + 1}: ${safeError(e as? Exception ?: Exception(e))}" }
             }
+            // A guide channel picked by hand beats automatic matching, and NONE means none at all.
+            val assignments = IptvGuideAssignmentStore.load()
+            // Our country guides fill in for channels the playlist's own guide does not cover.
+            // Country guides the user chose to download. A failed download keeps the copy already on disk.
+            IptvCountryGuideSync.sync(IptvSettingsStore.load().countryGuideCountries.toSet())?.let { errors += it }
+            val countryGuide = IptvCountryGuide.load()
+            var ownCount = 0
+            var fallbackCount = 0
+            var noneCount = 0
+            val matchLines = StringBuilder()
             val programs = channels.associate { channel ->
-                val id = channel.tvgId?.takeIf { it in epgById }
-                    ?: channel.tvgName?.lowercase(Locale.ROOT)?.let(idsByName::get)
-                    ?: idsByName[channel.name.lowercase(Locale.ROOT)]
-                channel.key to (id?.let(epgById::get) ?: emptyList())
+                val manual = assignments[channel.key]
+                val id = when {
+                    manual == IptvGuideAssignmentStore.NONE -> null
+                    manual != null -> manual.takeIf { it in epgById }
+                    else -> channel.tvgId?.takeIf { it in epgById }
+                        ?: channel.tvgName?.lowercase(Locale.ROOT)?.let(idsByName::get)
+                        ?: idsByName[channel.name.lowercase(Locale.ROOT)]
+                }
+                val own = id?.let(epgById::get).orEmpty()
+                val fallback = if (manual == IptvGuideAssignmentStore.NONE || own.isNotEmpty()) {
+                    emptyList()
+                } else {
+                    countryGuide.lookup(channel.tvgId, channel.tvgName, channel.name)
+                }
+                val result = own.ifEmpty { fallback }
+                val status = when {
+                    own.isNotEmpty() -> { ownCount++; "OWN     " }
+                    fallback.isNotEmpty() -> { fallbackCount++; "COUNTRY " }
+                    else -> { noneCount++; "NONE    " }
+                }
+                matchLines.append(status).append(channel.name)
+                    .append("  [tvg-id=").append(channel.tvgId.orEmpty())
+                    .append(" tvg-name=").append(channel.tvgName.orEmpty()).append("]\n")
+                channel.key to result
+            }
+            // Written each load so you can see which channels got a guide and from where.
+            runCatching {
+                java.nio.file.Files.createDirectories(IptvSourceStore.dataDir())
+                val report = java.nio.file.Files.createTempFile(IptvSourceStore.dataDir(), "guide-matches-", ".tmp")
+                val header = "Channels: ${channels.size}  own guide: $ownCount  country data: $fallbackCount  no guide: $noneCount\n\n"
+                java.nio.file.Files.writeString(report, header + matchLines.toString())
+                java.nio.file.Files.move(
+                    report,
+                    IptvSourceStore.dataDir().resolve("country-guide-matches.txt"),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
             }
             onProgress(
                 IptvLoadProgress(
@@ -270,12 +316,35 @@ internal object IptvLoader {
                     fraction = 1f,
                 ),
             )
+            // Names per guide channel, so the guide picker can list real choices.
+            val guideChannelNames = LinkedHashMap<String, List<String>>()
+            idsByName.forEach { (name, id) ->
+                if (id in epgById) guideChannelNames[id] = (guideChannelNames[id].orEmpty() + name).distinct()
+            }
             IptvGuide(
                 channels.sortedWith(compareBy(LiveChannel::sourceName, LiveChannel::group, LiveChannel::number)),
                 programs,
                 errors,
                 movies.sortedWith(compareBy(VodItem::sourceName, VodItem::group, VodItem::name)),
+                guideChannelNames,
             )
+        }
+    }
+
+    /** Reads an addon catalog as channels. Streams are looked up when a channel is opened. Never throws. */
+    private suspend fun loadAddonSource(source: IptvSource, onFraction: (Float) -> Unit): SourceResult {
+        onFraction(0f)
+        return try {
+            val channels = IptvAddonChannels.load(source)
+            onFraction(1f)
+            SourceResult(
+                channels,
+                emptyList(),
+                emptyList(),
+                if (channels.isEmpty()) listOf("${source.name}: the addon returned no channels.") else emptyList(),
+            )
+        } catch (e: Exception) {
+            SourceResult(emptyList(), emptyList(), emptyList(), listOf("${source.name}: ${safeError(e)}"))
         }
     }
 
@@ -283,18 +352,11 @@ internal object IptvLoader {
     private suspend fun loadSource(
         source: IptvSource,
         sourceIndex: Int,
-        vodBudget: java.util.concurrent.atomic.AtomicInteger,
         onFraction: (Float) -> Unit,
     ): SourceResult {
-        if (source.kind.equals("stalker", true)) {
-            return loadStalkerSource(source, onFraction)
-        }
+        if (source.kind == "addon") return loadAddonSource(source, onFraction)
         val playlistUrl = try {
-            if (source.kind == "xtream") {
-                xtreamUrl(source, "get.php", "type=m3u_plus&output=ts")
-            } else {
-                normalizePlaylistUrl(source.url)
-            }
+            if (source.kind == "xtream") xtreamUrl(source, "get.php", "type=m3u_plus&output=ts") else source.url
         } catch (e: Exception) {
             return SourceResult(emptyList(), emptyList(), emptyList(), listOf("${source.name}: ${safeError(e)}"))
         }
@@ -304,6 +366,9 @@ internal object IptvLoader {
                 var totalBytes = 0L
                 var lastEmit = 0L
                 val sourceMovies = ArrayList<VodItem>()
+                // Counted per source. A shared counter made the truncation depend on which
+                // playlist happened to finish first.
+                var vodBudget = MAX_VOD_ITEMS
                 val playlist = open(playlistUrl, onLength = { totalBytes = it }).use { raw ->
                     val input = CountingInputStream(raw) { read ->
                         val nowMs = System.currentTimeMillis()
@@ -314,7 +379,7 @@ internal object IptvLoader {
                     }
                     input.reader(Charsets.UTF_8).buffered(256 * 1024).use { reader ->
                         M3uParser.parse(reader, { url -> isVodEntry(url) }) { entry ->
-                            if (vodBudget.getAndDecrement() > 0) {
+                            if (vodBudget-- > 0) {
                                 val number = sourceMovies.size + 1
                                 sourceMovies += VodItem(
                                     key = source.id + ":" + stableId("vod|${entry.url}|$number"),
@@ -353,16 +418,17 @@ internal object IptvLoader {
                     )
                 }
                 if (channels.isEmpty() && source.kind.equals("xtream", true)) {
-                    val apiChannels = runCatching { xtreamApiChannels(source) }.getOrNull().orEmpty()
-                    if (apiChannels.isNotEmpty()) {
-                        return SourceResult(apiChannels, sourceMovies, playlist.epgUrls.toList(), emptyList())
+                    val apiChannels = runCatching { xtreamApiChannels(source) }.getOrNull()
+                    if (!apiChannels.isNullOrEmpty()) {
+                        val apiMovies = xtreamVod(source, sourceMovies)
+                        return SourceResult(apiChannels, apiMovies, playlist.epgUrls.toList(), emptyList())
                     }
                 }
                 if (channels.isEmpty()) {
                     errors += "${source.name}: the link returned no channels. It may be a login page, " +
                         "an HTML page, or a redirect the provider only allows in its own app."
                 }
-                return SourceResult(channels, sourceMovies, playlist.epgUrls.toList(), errors)
+                return SourceResult(channels, xtreamVod(source, sourceMovies), playlist.epgUrls.toList(), errors)
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 lastError = e
@@ -370,9 +436,9 @@ internal object IptvLoader {
             }
         }
         if (source.kind.equals("xtream", true)) {
-            val apiChannels = runCatching { xtreamApiChannels(source) }.getOrNull().orEmpty()
-            if (apiChannels.isNotEmpty()) {
-                return SourceResult(apiChannels, emptyList(), emptyList(), emptyList())
+            val apiChannels = runCatching { xtreamApiChannels(source) }.getOrNull()
+            if (!apiChannels.isNullOrEmpty()) {
+                return SourceResult(apiChannels, xtreamVod(source, emptyList()), emptyList(), emptyList())
             }
         }
         return SourceResult(
@@ -381,80 +447,6 @@ internal object IptvLoader {
             emptyList(),
             listOf("${source.name}: ${safeError(lastError ?: IOException("Playlist download failed"))}"),
         )
-    }
-
-    /**
-     * A Stalker / Ministra portal: the channel list and guide come from the portal itself; the saved
-     * channel URL is a `stalker://` pseudo link and is resolved to a temporary stream just before playback.
-     */
-    private suspend fun loadStalkerSource(
-        source: IptvSource,
-        onFraction: (Float) -> Unit,
-    ): SourceResult {
-        if (!StalkerClient.isValidMac(source.username)) {
-            return SourceResult(
-                emptyList(), emptyList(), emptyList(),
-                listOf("${source.name}: enter a valid MAC address for the portal."),
-            )
-        }
-        return runCatching {
-            onFraction(0.05f)
-            val client = StalkerClient(source.url, source.username, StalkerLinks.http)
-            val genres = runCatching { client.genres() }.getOrDefault(emptyMap())
-            onFraction(0.15f)
-            val channels = client.channels()
-            onFraction(0.55f)
-            val guide = client.guide(24)
-            onFraction(0.9f)
-
-            val live = channels.map { ch ->
-                LiveChannel(
-                    key = source.id + ":" + stableId("stalker|${ch.id}"),
-                    sourceId = source.id,
-                    sourceName = source.name,
-                    name = ch.name,
-                    tvgId = StalkerClient.tvgId(ch),
-                    tvgName = ch.name,
-                    logo = ch.logo,
-                    group = genres[ch.genreId]?.ifBlank { null } ?: "Stalker",
-                    number = ch.number,
-                    url = StalkerClient.channelUrl(source.id, ch),
-                    headers = emptyMap(),
-                    catchup = null,
-                    drm = null,
-                )
-            }
-            val programs = buildMap<String, List<EpgProgram>> {
-                channels.forEach { ch ->
-                    val list = guide[ch.id].orEmpty().map {
-                        EpgProgram(
-                            startMs = it.startSec * 1000,
-                            stopMs = it.stopSec * 1000,
-                            title = it.title,
-                            description = it.description,
-                        )
-                    }
-                    if (list.isNotEmpty()) put(StalkerClient.tvgId(ch), list)
-                }
-            }
-            onFraction(1f)
-            SourceResult(
-                channels = live,
-                movies = emptyList(),
-                epgUrls = emptyList(),
-                errors = if (live.isEmpty()) {
-                    listOf("${source.name}: the portal returned no channels.")
-                } else {
-                    emptyList()
-                },
-                programs = programs,
-            )
-        }.getOrElse { e ->
-            SourceResult(
-                emptyList(), emptyList(), emptyList(),
-                listOf("${source.name}: ${safeError(e as? Exception ?: Exception(e))}"),
-            )
-        }
     }
 
     /**
@@ -521,7 +513,7 @@ internal object IptvLoader {
             ((this as? kotlinx.serialization.json.JsonObject)?.get(key) as? kotlinx.serialization.json.JsonPrimitive)
                 ?.content?.takeIf { it.isNotBlank() && it != "null" }
 
-        val base = cleanXtreamServer(source.url)
+        val base = source.url.trim().trimEnd('/')
         require(base.startsWith("http://") || base.startsWith("https://")) { "Xtream server must be HTTP(S)" }
         fun encoded(value: String) = URLEncoder.encode(value, StandardCharsets.UTF_8)
         val api = "$base/player_api.php?username=${encoded(source.username)}&password=${encoded(source.password)}"
@@ -568,8 +560,79 @@ internal object IptvLoader {
         }
     }
 
+    /**
+     * Combines the Xtream VOD catalogues with whatever the M3U playlist supplied, and files
+     * playlist episodes under their show.
+     *
+     * The API is authoritative: it returns movies and series in full, where the m3u_plus export is
+     * partial and usually omits series entirely. Playlist entries are only kept for titles the API
+     * did not return, so the same film does not appear twice.
+     */
+    private fun xtreamVod(source: IptvSource, fromPlaylist: List<VodItem>): List<VodItem> {
+        // Only Xtream logins have a JSON API; a plain M3U link still needs its episodes grouped.
+        if (!source.kind.equals("xtream", true)) return IptvVodSplit.split(fromPlaylist)
+        val formats = runCatching { xtreamOutputFormats(source) }.getOrDefault(emptyList())
+        return xtreamVod(source, fromPlaylist, formats)
+    }
+
+    private fun xtreamVod(
+        source: IptvSource,
+        fromPlaylist: List<VodItem>,
+        formats: List<String>,
+    ): List<VodItem> {
+        val movies = runCatching { IptvXtreamVod.load(source, VodKind.MOVIE, formats, ::open) }.getOrNull()
+        val series = runCatching { IptvXtreamVod.load(source, VodKind.SERIES, formats, ::open) }.getOrNull()
+        if (movies == null && series == null) return IptvVodSplit.split(fromPlaylist)
+
+        val merged = ArrayList<VodItem>((movies?.size ?: 0) + (series?.size ?: 0) + fromPlaylist.size)
+        merged += movies.orEmpty()
+        val apiSeries = series.orEmpty()
+        merged += apiSeries
+        if (fromPlaylist.isNotEmpty()) {
+            // A show the API already lists must not be added again from its playlist episodes.
+            val knownMovies = movies.orEmpty().mapTo(HashSet()) { vodKey(it.name) }
+            val knownShows = apiSeries.mapTo(HashSet()) { vodKey(it.name) }
+            val grouped = IptvVodSplit.split(fromPlaylist)
+            merged += grouped.filter { item ->
+                when (item.kind) {
+                    VodKind.MOVIE -> vodKey(item.name) !in knownMovies
+                    VodKind.SERIES -> vodKey(item.name) !in knownShows
+                }
+            }
+        }
+        return IptvXtreamVod.trimEpisodeCache(merged)
+    }
+
+    /** Titles compare without case or punctuation, the way providers vary them between endpoints. */
+    private fun vodKey(name: String): String =
+        name.lowercase().filter { it.isLetterOrDigit() }
+
+    /** `user_info.allowed_output_formats`, used to pick a container the account can actually play. */
+    private fun xtreamOutputFormats(source: IptvSource): List<String> {
+        val text = open(xtreamUrl(source, "player_api.php")).use {
+            it.reader(Charsets.UTF_8).readText()
+        }
+        val root = kotlinx.serialization.json.Json
+            .parseToJsonElement(text) as? kotlinx.serialization.json.JsonObject ?: return emptyList()
+        val user = root["user_info"] as? kotlinx.serialization.json.JsonObject ?: return emptyList()
+        val allowed = user["allowed_output_formats"] as? kotlinx.serialization.json.JsonArray
+            ?: return emptyList()
+        return allowed.mapNotNull { it.jsonPrimitive.content?.lowercase() }
+    }
+
+    /**
+     * Episodes of one series, through Xtream's `get_series_info`. Blank for anything that is not a
+     * series or that has already been fetched.
+     */
+    fun loadSeriesEpisodes(source: IptvSource, seriesId: String): List<VodEpisode> {
+        if (seriesId.isBlank()) return emptyList()
+        val formats = runCatching { xtreamOutputFormats(source) }.getOrDefault(emptyList())
+        return runCatching { IptvXtreamVod.episodes(source, seriesId, formats, ::open) }
+            .getOrDefault(emptyList())
+    }
+
     private fun open(rawUrl: String, onLength: (Long) -> Unit = {}): InputStream {
-        val uri = URI.create(normalizePlaylistUrl(rawUrl))
+        val uri = URI.create(rawUrl.trim())
         require(uri.scheme?.lowercase() in setOf("http", "https", "file")) { "Use an HTTP(S) or file URL" }
         if (uri.scheme.equals("file", ignoreCase = true)) {
             runCatching { Files.size(Path.of(uri)) }.getOrNull()?.let(onLength)
@@ -638,7 +701,7 @@ internal object IptvLoader {
     }
 
     private fun xtreamUrl(source: IptvSource, endpoint: String, extra: String = ""): String {
-        val base = cleanXtreamServer(source.url)
+        val base = source.url.trim().trimEnd('/')
         require(base.startsWith("http://") || base.startsWith("https://")) { "Xtream server must be HTTP(S)" }
         fun encoded(value: String) = URLEncoder.encode(value, StandardCharsets.UTF_8)
         val query = "username=${encoded(source.username)}&password=${encoded(source.password)}"
@@ -667,9 +730,10 @@ internal object IptvLoader {
             s.url.trim().trimEnd('/').lowercase(),
             s.username.trim(),
             s.password,
+            s.catalogId,
         ).joinToString("\u0001")
 
-    private fun stableId(value: String): String {
+    internal fun stableId(value: String): String {
         val bytes = digest.get().digest(value.toByteArray(StandardCharsets.UTF_8))
         val out = CharArray(16)
         for (i in 0 until 8) {

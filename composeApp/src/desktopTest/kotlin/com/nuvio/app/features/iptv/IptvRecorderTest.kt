@@ -3,126 +3,116 @@ package com.nuvio.app.features.iptv
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
-import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class IptvRecorderTest {
     @Test
-    fun `keeps recording after the provider closes the stream`() {
-        val dir = Files.createTempDirectory("nuvio-recorder-reconnect-")
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.executor = Executors.newCachedThreadPool()
+    fun reconnectsWhenLiveStreamClosesAResponse() {
+        val directory = Files.createTempDirectory("nuvio-iptv-recorder-test-")
+        val previousFolder = IptvRecordingStore.folder()
         val requests = AtomicInteger()
-        val chunk = ByteArray(64 * 1024) { 0x47 }
-        server.createContext("/live.ts") { exchange ->
-            requests.incrementAndGet()
+        val secondResponseStarted = CountDownLatch(1)
+        val finishSecondResponse = CountDownLatch(1)
+        val executor = Executors.newCachedThreadPool()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = executor
+        server.createContext("/live") { exchange ->
+            val request = requests.incrementAndGet()
             exchange.sendResponseHeaders(200, 0)
             exchange.responseBody.use { output ->
-                repeat(4) { output.write(chunk) }
+                output.write("chunk-$request".toByteArray())
+                output.flush()
+                if (request == 2) {
+                    secondResponseStarted.countDown()
+                    finishSecondResponse.await(5, TimeUnit.SECONDS)
+                }
             }
         }
         server.start()
         try {
-            IptvRecordingStore.setFolder(dir)
-            IptvRecorder.start(
-                "Reconnect test",
-                "http://127.0.0.1:${server.address.port}/live.ts",
-                emptyMap(),
-            )
-            val deadline = System.currentTimeMillis() + 15_000
-            while (System.currentTimeMillis() < deadline && requests.get() < 2) Thread.sleep(100)
+            IptvRecordingStore.setFolder(directory)
+            IptvRecorder.start("Live channel", "http://127.0.0.1:${server.address.port}/live", emptyMap())
 
-            assertTrue(requests.get() >= 2, "the recorder should reopen a dropped stream")
-            assertTrue(IptvRecorder.recording, "a dropped live stream must not end the recording")
-            val file = IptvRecorder.activeFile ?: error("no active recording file")
-            Thread.sleep(800)
-            assertTrue(Files.size(file) >= chunk.size * 2L, "bytes from both connections should be kept")
+            assertTrue(secondResponseStarted.await(8, TimeUnit.SECONDS), "recorder should reconnect after the first response ends")
+            awaitCondition { IptvRecorder.recordings().firstOrNull()?.let(Files::size)?.let { it >= 14L } == true }
+
+            assertTrue(IptvRecorder.recording, "a short HTTP response must not end the recording")
+            assertEquals("chunk-1chunk-2", Files.readString(IptvRecorder.recordings().first()))
         } finally {
             IptvRecorder.stop()
+            finishSecondResponse.countDown()
             server.stop(0)
-            IptvRecordingStore.reset()
-            runCatching { dir.toFile().deleteRecursively() }
+            executor.shutdownNow()
+            IptvRecordingStore.setFolder(previousFolder)
+            directory.toFile().deleteRecursively()
         }
     }
 
     @Test
-    fun `records every segment of a finished HLS playlist`() {
-        val dir = Files.createTempDirectory("nuvio-recorder-hls-")
-        val first = ByteArray(32 * 1024) { 0x11 }
-        val second = ByteArray(48 * 1024) { 0x22 }
+    fun recordsAnHlsChannelReturnedFromAnEndpointWithoutAnM3u8Suffix() {
+        val directory = Files.createTempDirectory("nuvio-iptv-hls-recorder-test-")
+        val previousFolder = IptvRecordingStore.folder()
+        val executor = Executors.newCachedThreadPool()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.executor = Executors.newCachedThreadPool()
-        server.createContext("/live.m3u8") { exchange ->
-            val body = """
+        server.executor = executor
+        val base = { "http://127.0.0.1:${server.address.port}" }
+        server.createContext("/channel") { exchange ->
+            // A media playlist naming two segments, then ending: the recorder should write both.
+            val manifest = """
                 #EXTM3U
                 #EXT-X-VERSION:3
-                #EXT-X-TARGETDURATION:2
-                #EXTINF:2,
-                first.ts
-                #EXTINF:2,
-                second.ts
+                #EXT-X-TARGETDURATION:4
+                #EXT-X-MEDIA-SEQUENCE:1
+                #EXTINF:4.0,
+                seg1.ts
+                #EXTINF:4.0,
+                seg2.ts
                 #EXT-X-ENDLIST
             """.trimIndent().toByteArray()
             exchange.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
-            exchange.sendResponseHeaders(200, body.size.toLong())
-            exchange.responseBody.use { it.write(body) }
+            exchange.sendResponseHeaders(200, manifest.size.toLong())
+            exchange.responseBody.use { it.write(manifest) }
         }
-        server.createContext("/first.ts") { exchange ->
-            exchange.sendResponseHeaders(200, first.size.toLong())
-            exchange.responseBody.use { it.write(first) }
+        server.createContext("/seg1.ts") { exchange ->
+            val bytes = "SEGMENT-ONE".toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
         }
-        server.createContext("/second.ts") { exchange ->
-            exchange.sendResponseHeaders(200, second.size.toLong())
-            exchange.responseBody.use { it.write(second) }
+        server.createContext("/seg2.ts") { exchange ->
+            val bytes = "SEGMENT-TWO".toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
         }
         server.start()
         try {
-            IptvRecordingStore.setFolder(dir)
-            IptvRecorder.start(
-                "HLS test",
-                "http://127.0.0.1:${server.address.port}/live.m3u8",
-                emptyMap(),
-            )
-            val deadline = System.currentTimeMillis() + 15_000
-            while (System.currentTimeMillis() < deadline && IptvRecorder.recording) Thread.sleep(100)
+            IptvRecordingStore.setFolder(directory)
+            IptvRecorder.start("HLS channel", "${base()}/channel?id=123", emptyMap())
+            awaitCondition {
+                IptvRecorder.recordings().firstOrNull()?.let(Files::size)?.let { it >= 22L } == true
+            }
 
-            assertTrue(!IptvRecorder.recording, "a playlist with ENDLIST finishes recording")
-            val file = IptvRecorder.activeFile ?: error("no active recording file")
-            assertContentEquals(first + second, Files.readAllBytes(file))
+            assertEquals(
+                "SEGMENT-ONESEGMENT-TWO",
+                Files.readString(IptvRecorder.recordings().first()),
+            )
         } finally {
             IptvRecorder.stop()
             server.stop(0)
-            IptvRecordingStore.reset()
-            runCatching { dir.toFile().deleteRecursively() }
+            executor.shutdownNow()
+            IptvRecordingStore.setFolder(previousFolder)
+            directory.toFile().deleteRecursively()
         }
     }
 
-    @Test
-    fun `parses a master playlist and prefers the highest bandwidth`() {
-        val text = """
-            #EXTM3U
-            #EXT-X-STREAM-INF:BANDWIDTH=900000
-            low/index.m3u8
-            #EXT-X-STREAM-INF:BANDWIDTH=4500000
-            high/index.m3u8
-        """.trimIndent()
-        assertEquals(
-            "http://example.test/streams/high/index.m3u8",
-            HlsRecording.pickVariant(text, "http://example.test/streams/master.m3u8"),
-        )
-    }
-
-    @Test
-    fun `newest window skips the start of a long live playlist`() {
-        val segments = (0 until 100).map {
-            HlsRecording.Segment("http://example.test/$it.ts", 2.0, null, it.toLong())
-        }
-        val window = HlsRecording.newestWindow(segments, 30.0)
-        assertEquals(15, window.size)
-        assertEquals("http://example.test/85.ts", window.first().url)
+    private fun awaitCondition(timeoutMs: Long = 5_000, condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (!condition() && System.nanoTime() < deadline) Thread.sleep(20)
+        assertTrue(condition(), "condition did not become true within ${timeoutMs}ms")
     }
 }

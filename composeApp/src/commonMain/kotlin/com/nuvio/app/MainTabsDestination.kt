@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.SportsSoccer
@@ -187,7 +188,19 @@ internal fun MainTabsDestination(
                     selected = activeSection == DesktopSection.MUSIC,
                     onClick = { sectionNavigation.open(DesktopSection.MUSIC) },
                 ),
-            )
+                // The Calendar is not shipped yet: it is still being brought up to the TV app's
+                // layout, so the section stays in the tree but has no way in from the menu.
+                if (DesktopSection.CALENDAR in DesktopShippedSections) {
+                    DesktopSidebarExtraItem(
+                        label = "Calendar",
+                        icon = Icons.Filled.DateRange,
+                        selected = activeSection == DesktopSection.CALENDAR,
+                        onClick = { sectionNavigation.open(DesktopSection.CALENDAR) },
+                    )
+                } else {
+                    null
+                },
+            ).filterNotNull()
         }
         val floatingNavigationItems = buildList {
             add(

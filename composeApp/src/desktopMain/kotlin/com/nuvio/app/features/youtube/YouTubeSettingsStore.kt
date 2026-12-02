@@ -150,6 +150,22 @@ internal object YouTubeSettingsStore {
         get() = openOnLastTabState.value
         set(value) { openOnLastTabState.value = value; store.putBoolean("open_on_last_tab", value) }
 
+    /**
+     * Videos taken off the Home "Continue Watching" row by hand.
+     *
+     * Only that row: the video stays in OneTube's History and YouTube's own watch history, because
+     * there is no per-video delete in the account API and removing it there would be destructive.
+     * Kept on this computer, like the rest of the OneTube settings.
+     */
+    private val hiddenHomeContinueWatchingState =
+        androidx.compose.runtime.mutableStateOf(store.getStringSet("hidden_home_continue_watching") ?: emptySet())
+    var hiddenHomeContinueWatching: Set<String>
+        get() = hiddenHomeContinueWatchingState.value
+        set(value) {
+            hiddenHomeContinueWatchingState.value = value
+            store.putStringSet("hidden_home_continue_watching", value)
+        }
+
     var lastTab: String
         get() = store.getString("last_tab").orEmpty()
         set(value) = store.putString("last_tab", value)
@@ -167,6 +183,11 @@ internal object YouTubeSettingsStore {
         get() = sponsorNoticeState.value
         set(value) { sponsorNoticeState.value = value; store.putBoolean("sponsor_notice", value) }
 
+    private val showHomeContinueWatchingState = bool("home_continue_watching", true)
+    var showHomeContinueWatching: Boolean
+        get() = showHomeContinueWatchingState.value
+        set(value) { showHomeContinueWatchingState.value = value; store.putBoolean("home_continue_watching", value) }
+
     fun reset() {
         store.removeAll(
             listOf(
@@ -177,6 +198,7 @@ internal object YouTubeSettingsStore {
                 "preferred_audio_language",
                 "storyboard_previews",
                 "live_chat",
+                "home_continue_watching",
                 "header_clock",
                 "auto_subtitles",
                 "subtitle_language",
@@ -189,6 +211,7 @@ internal object YouTubeSettingsStore {
                 "hidden_tabs",
                 "tab_order",
                 "open_on_last_tab",
+                "hidden_home_continue_watching",
                 "sponsor_ask",
                 "sponsor_notice",
                 "translate_captions",
@@ -210,8 +233,10 @@ internal object YouTubeSettingsStore {
         hiddenTabsState.value = emptySet()
         tabOrderState.value = emptyList()
         openOnLastTabState.value = false
+        hiddenHomeContinueWatchingState.value = emptySet()
         sponsorAskState.value = false
         sponsorNoticeState.value = true
+        showHomeContinueWatchingState.value = true
     }
 
     fun qualityHeight(label: String): Int? = when (label) {

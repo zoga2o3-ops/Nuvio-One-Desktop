@@ -239,8 +239,17 @@ private fun selectPreferredAudioTrack(
 }
 
 @Composable
-internal fun YouTubeDesktopScreen(onBack: () -> Unit) {
-    YouTubeApp(onBack = onBack, music = false)
+internal fun YouTubeDesktopScreen(
+    onBack: () -> Unit,
+    initialVideo: YouTubeVideoItem? = null,
+    onInitialVideoHandled: () -> Unit = {},
+) {
+    YouTubeApp(
+        onBack = onBack,
+        music = false,
+        initialVideo = initialVideo,
+        onInitialVideoHandled = onInitialVideoHandled,
+    )
 }
 
 @Composable
@@ -248,6 +257,8 @@ private fun YouTubeApp(
     onBack: () -> Unit,
     music: Boolean,
     onPlayMusic: ((YouTubeVideoItem) -> Unit)? = null,
+    initialVideo: YouTubeVideoItem? = null,
+    onInitialVideoHandled: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
@@ -375,11 +386,9 @@ private fun YouTubeApp(
         signedIn = runCatching { YouTubeEngine.isSignedIn() }.getOrDefault(false)
         if (signedIn) {
             loadAccounts()
-        } else {
-            // Signed out here: drop any account the engine still holds, so suggestions and subscriptions aren't
-            // taken from a previous sign-in.
-            runCatching { YouTubeEngine.signOutAll() }
         }
+        // Not signed in: leave any saved account alone. This check can run before the saved account has been
+        // restored, so only an explicit sign-out may remove accounts.
     }
 
     LaunchedEffect(Unit) {
@@ -548,6 +557,12 @@ private fun YouTubeApp(
                 )
             }
         }
+    }
+
+    LaunchedEffect(initialVideo?.videoId) {
+        val video = initialVideo ?: return@LaunchedEffect
+        if (!music) openVideo(video)
+        onInitialVideoHandled()
     }
 
     fun openChannel(channelId: String, name: String) {
@@ -5076,6 +5091,14 @@ private fun YouTubeSettingsBody(
                         )
 
                         SettingsSectionLabel("Layout")
+                        SettingsToggle(
+                            title = "Continue Watching on Home",
+                            description = "Show unfinished videos from your YouTube history on Home.",
+                            checked = YouTubeSettingsStore.showHomeContinueWatching,
+                            onCheckedChange = { enabled ->
+                                com.nuvio.app.features.home.HomeYouTubeContinueWatchingSource.setEnabled(enabled)
+                            },
+                        )
                         SettingsChoiceRow(
                             title = "Posters per row",
                             options = listOf("Auto", "3", "4", "5", "6"),

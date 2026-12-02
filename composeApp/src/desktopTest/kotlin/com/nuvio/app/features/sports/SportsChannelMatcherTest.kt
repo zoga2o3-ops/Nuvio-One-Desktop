@@ -142,6 +142,35 @@ class SportsChannelMatcherTest {
     }
 
     @Test
+    fun manualGameChannelWinsAndBlockedSuggestionsAreRemoved() {
+        val eventId = "test-${System.nanoTime()}"
+        val picked = channel("My chosen sports feed", number = 8)
+        val wrong = channel("NBA TV", number = 1)
+        val channels = listOf(wrong, picked)
+        val event = SportsEvent(
+            id = eventId,
+            title = "Lakers vs Warriors",
+            leagueName = "NBA",
+            sport = "Basketball",
+            homeTeam = "Los Angeles Lakers",
+            awayTeam = "Golden State Warriors",
+            state = "pre",
+        )
+
+        try {
+            SportsSettings.pickChannel(eventId, picked.key)
+            SportsSettings.blockChannel(eventId, wrong.key)
+
+            val results = matchSportsChannels(event, channels)
+            assertEquals(picked.key, results.firstOrNull()?.key)
+            assertTrue(results.none { it.key == wrong.key })
+        } finally {
+            SportsSettings.pickChannel(eventId, null)
+            SportsSettings.unblockChannel(eventId, wrong.key)
+        }
+    }
+
+    @Test
     fun gamesWithoutAStateGoLiveFromTheStartTime() {
         val live = SportsEvent(
             id = "live",

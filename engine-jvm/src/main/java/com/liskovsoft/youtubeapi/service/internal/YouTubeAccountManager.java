@@ -307,6 +307,8 @@ public class YouTubeAccountManager {
 
     public void init() {
         restoreAccounts();
+        // A saved list can come back with no account marked selected. Pick one, so the sign-in check sees it.
+        fixSelectedAccount();
     }
 
     public void addOnAccountChange(OnAccountChange listener) {

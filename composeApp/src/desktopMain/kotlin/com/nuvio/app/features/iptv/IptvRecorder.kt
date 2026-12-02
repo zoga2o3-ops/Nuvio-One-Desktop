@@ -3,17 +3,10 @@ package com.nuvio.app.features.iptv
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import com.nuvio.app.features.autosync.AutoSyncMpvEngineController
-import com.nuvio.app.features.player.PlayerEngineController
-import com.nuvio.app.features.player.desktop.NativePlayerController
 import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.IOException
-import java.io.InputStream
-import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URI
-import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
@@ -25,54 +18,46 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Basic DVR: copies an HTTP MPEG-TS/HLS/MP4 stream to the configured recordings folder
- * (%APPDATA%\Nuvio\recordings by default) until the user stops it.
+ * Live TV DVR.
  *
- * If the channel is already playing in the built-in player, recording starts from that player's
- * own connection. That avoids a second connection, which providers with a one-connection account
- * close after a few seconds. Otherwise the stream is downloaded directly, and a connection the
- * provider drops is reopened and appended to the same file.
+ * Two kinds of channel are handled:
+ *  - a direct MPEG-TS/MP4 stream is copied byte for byte, with reconnects when the provider ends
+ *    the response;
+ *  - an HLS channel (a playlist, or an endpoint that answers with one) is recorded by following
+ *    its segments, which is the only way an adaptive channel can be recorded at all.
+ *
+ * Every decision is logged to [IptvRecorderLog]: a debug report previously contained nothing about
+ * a failed recording, which made "it starts then stops" impossible to diagnose.
  */
 internal object IptvRecorder {
-    private const val CONNECT_TIMEOUT_MS = 20_000
-    private const val READ_TIMEOUT_MS = 60_000
-    private const val MAX_REDIRECTS = 8
-    private const val MAX_BACKOFF_MS = 15_000L
-    private const val LIVE_HLS_LEAD_SECONDS = 30.0
-    private const val USER_AGENT = "NuvioOneDesktop/0.1"
-
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
-    private val hlsKeys = HashMap<String, ByteArray>()
-
     private var job: Job? = null
-    /** The stream being recorded, kept when the player hands the recording over to the downloader. */
-    private var sourceUrl = ""
-    private var sourceHeaders: Map<String, String> = emptyMap()
-    /** Set while [activeFile] is being written by mpv. */
-    private var playerRecorder: NativePlayerController? = null
-
-    @Volatile private var generation = 0
-    @Volatile private var stopped = true
-    @Volatile private var connection: HttpURLConnection? = null
+    private var connection: HttpURLConnection? = null
+    private var generation = 0L
 
     var activeFile by mutableStateOf<Path?>(null)
         private set
     var activeName by mutableStateOf("")
         private set
+    /** The channel a recording is of; [activeName] is the programme's title. */
+    var activeChannelName by mutableStateOf("")
+        private set
     var startedAtMs by mutableStateOf(0L)
         private set
     var recording by mutableStateOf(false)
         private set
-    /** A fatal recording problem; the recording has ended. */
     var error by mutableStateOf<String?>(null)
         private set
-    /** A temporary message while the recorder is reconnecting or switching sources. */
-    var notice by mutableStateOf<String?>(null)
+
+    /** True when the current recording is following an HLS playlist. */
+    var recordingHls by mutableStateOf(false)
         private set
 
     val isRecording: Boolean get() = recording
@@ -83,7 +68,7 @@ internal object IptvRecorder {
     fun recordings(): List<Path> = runCatching {
         Files.list(directory).use { stream ->
             stream
-                .filter { Files.isRegularFile(it) }
+                .filter { Files.isRegularFile(it) && !it.fileName.toString().endsWith(".json") }
                 .sorted(Comparator.comparing<Path, Long> { Files.getLastModifiedTime(it).toMillis() }.reversed())
                 .toList()
         }
@@ -91,500 +76,362 @@ internal object IptvRecorder {
 
     fun delete(path: Path) {
         runCatching { Files.deleteIfExists(path) }
+        IptvRecordingMetaStore.delete(path)
     }
 
     /**
-     * Starts recording from the player that is already showing [url]. Uses mpv's own stream
-     * recording, so no second provider connection is opened. Returns false when the player can't
-     * record (HLS, no current player handle), and the caller should use [start] instead.
+     * Starts recording [url]. [name] is what the recording is called — the programme on now, as
+     * the TV names it; [channelName] is the channel it is on, kept separately because the folder is
+     * named from [name] while `info.json` records both.
      */
-    fun startFromPlayer(
+    fun start(
         name: String,
         url: String,
         headers: Map<String, String>,
-        controller: PlayerEngineController?,
-    ): Boolean {
-        if (url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)) return false
-        val native = unwrap(controller) ?: return false
+        channelName: String = "",
+    ) {
         synchronized(lock) {
-            if (recording) return false
-            val file = newFile(name, url)
-            runCatching { Files.newOutputStream(file, StandardOpenOption.CREATE).close() }
-            if (!native.setStreamRecord(file.toAbsolutePath().toString())) {
-                runCatching { Files.deleteIfExists(file) }
-                return false
+            if (recording) {
+                IptvRecorderLog.line("start ignored: already recording $activeName")
+                return
             }
             error = null
-            notice = null
+            val looksHls = url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+            val safeName = name
+                .replace(Regex("""[^A-Za-z0-9._ -]"""), "_")
+                .trim()
+                .take(60)
+                .ifBlank { "recording" }
+            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+            // An HLS recording becomes one transport stream, so the extension never follows the
+            // playlist's own suffix.
+            val extension = if (!looksHls && url.substringBefore('?').endsWith(".mp4", ignoreCase = true)) "mp4" else "ts"
+            val file = directory.resolve("$safeName-$stamp.$extension")
+            val run = ++generation
             activeFile = file
             activeName = name
+            activeChannelName = channelName.ifBlank { name }
             startedAtMs = System.currentTimeMillis()
-            sourceUrl = url
-            sourceHeaders = headers
-            stopped = false
-            playerRecorder = native
             recording = true
-            generation++
-            val token = generation
-            job = scope.launch {
-                // mpv can accept the option but a provider/format may not support recording it.
-                // After a few seconds of an empty file, carry on through the network instead.
-                delay(6_000)
-                if (token == generation && recording && playerRecorder === native) {
-                    val size = runCatching { Files.size(file) }.getOrDefault(0L)
-                    if (size < 16 * 1024L) {
-                        synchronized(lock) {
-                            if (token == generation && recording && playerRecorder === native) {
-                                detachPlayerToHttp("The player didn't record; recording from the stream instead.")
+            recordingHls = looksHls
+            IptvRecordingMetaStore.write(
+                file,
+                IptvRecordingMeta(
+                    title = name,
+                    channelName = activeChannelName,
+                    startedAtMs = startedAtMs,
+                    status = IptvRecordingMeta.RECORDING,
+                ),
+            )
+            IptvRecorderLog.line(
+                "start name=\"$name\" channel=\"$activeChannelName\" hls=$looksHls file=${file.fileName} " +
+                    "headers=${headers.keys.joinToString(",")}",
+            )
+            job = scope.launch { capture(run, file, url, headers) }
+            // Announce it on the share straight away so the TV and phone show it as recording;
+            // the media follows when it finishes, because they read a file's whole length before
+            // playing it and a partly-copied file would play cut short.
+            publishToShare(
+                name = name,
+                file = file,
+                startedAtMs = startedAtMs,
+                status = "RECORDING",
+                media = null,
+                channelName = activeChannelName,
+            )
+        }
+    }
+
+    /**
+     * The folder this recording occupies on the share, or null when no share is set up.
+     *
+     * Named and placed the way the TV does it: the title plus start time, at the share root.
+     */
+    private fun shareFolder(title: String, startedAtMs: Long): Pair<IptvSmbConfig, String>? {
+        val config = IptvSmbStore.load() ?: return null
+        return config to IptvRecordingPublisher.folderFor(title, startedAtMs)
+    }
+
+    /**
+     * Called after a recording has been written to the share, so the recordings list can re-read
+     * it instead of waiting for the user to press Refresh.
+     */
+    var onPublished: (() -> Unit)? = null
+
+    /**
+     * Writes (or updates) this recording's entry on the share. The media is only uploaded once the
+     * recording ends, so other devices never open a half-written file.
+     */
+    private fun publishToShare(
+        name: String,
+        file: Path,
+        startedAtMs: Long,
+        status: String,
+        media: Path?,
+        channelName: String = "",
+    ) {
+        val (config, folder) = shareFolder(name, startedAtMs) ?: return
+        scope.launch(Dispatchers.IO) {
+            var published = false
+            runCatching {
+                val size = media?.let { runCatching { Files.size(it) }.getOrDefault(0L) } ?: 0L
+                val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+                val uploaded = media?.let { IptvRecordingPublisher.uploadMedia(config, folder, it) }
+                published = IptvRecordingPublisher.publish(
+                    config = config,
+                    folder = folder,
+                    info = IptvRecordingPublisher.RecordingInfo(
+                        // The programme's title names the recording; the channel it was on goes
+                        // in its own field, the way the TV splits them.
+                        title = name,
+                        channelName = channelName.ifBlank { name },
+                        startedAtMs = startedAtMs,
+                        endedAtMs = if (media != null) System.currentTimeMillis() else null,
+                        status = status,
+                        durationSec = durationMs / 1000.0,
+                        sizeBytes = size,
+                    ),
+                    mediaName = uploaded,
+                )
+            }
+            if (published) onPublished?.invoke()
+        }
+    }
+
+    private suspend fun capture(run: Long, file: Path, url: String, headers: Map<String, String>) {
+        var failure: Exception? = null
+        var emptyResponses = 0
+        var reconnects = 0
+        var hlsSwitched = false
+        try {
+            while (currentCoroutineContext().isActive) {
+                var conn: HttpURLConnection? = null
+                var bytesThisResponse = 0L
+                try {
+                    conn = URI.create(url).toURL().openConnection() as HttpURLConnection
+                    synchronized(lock) {
+                        if (generation != run) return
+                        connection = conn
+                    }
+                    conn.instanceFollowRedirects = true
+                    conn.connectTimeout = 20_000
+                    conn.readTimeout = 60_000
+                    headers.forEach { (key, value) -> if (key.isNotBlank()) conn.setRequestProperty(key, value) }
+                    if (headers.keys.none { it.equals("User-Agent", true) }) {
+                        conn.setRequestProperty("User-Agent", "NuvioOneDesktop/0.1")
+                    }
+
+                    val status = conn.responseCode
+                    val contentType = conn.contentType
+                    IptvRecorderLog.line("connect status=$status type=$contentType attempt=${reconnects + 1}")
+                    if (status in 400..499 && status != 408 && status != 429) {
+                        throw PermanentRecordingException("The channel returned HTTP $status.")
+                    }
+                    if (status !in 200..299) throw IOException("The channel returned HTTP $status.")
+
+                    BufferedInputStream(conn.inputStream).use { input ->
+                        // An endpoint that answers with a playlist rather than media is recorded
+                        // by following its segments instead of failing.
+                        if (isHlsResponse(contentType, input)) {
+                            hlsSwitched = true
+                            IptvRecorderLog.line("hls detected from response, following segments")
+                            conn.disconnect()
+                            synchronized(lock) { if (connection === conn) connection = null }
+                            recordHls(run, file, url, headers)
+                            return
+                        }
+                        Files.newOutputStream(file, StandardOpenOption.CREATE, StandardOpenOption.APPEND).use { output ->
+                            val buffer = ByteArray(256 * 1024)
+                            while (currentCoroutineContext().isActive) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                if (read == 0) continue
+                                output.write(buffer, 0, read)
+                                bytesThisResponse += read
                             }
                         }
                     }
+                    if (bytesThisResponse == 0L) {
+                        emptyResponses++
+                        IptvRecorderLog.line("response ended with no data (empty=$emptyResponses)")
+                        if (emptyResponses >= MAX_EMPTY_RESPONSES) {
+                            throw IOException("The channel closed without sending any video data.")
+                        }
+                    } else {
+                        IptvRecorderLog.line("response ended after $bytesThisResponse bytes, reconnecting")
+                        emptyResponses = 0
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: PermanentRecordingException) {
+                    throw e
+                } catch (e: Exception) {
+                    IptvRecorderLog.line("attempt failed: ${e.javaClass.simpleName}: ${e.message}")
+                    if (bytesThisResponse == 0L) emptyResponses++ else emptyResponses = 0
+                    if (emptyResponses >= MAX_EMPTY_RESPONSES) throw e
+                } finally {
+                    conn?.disconnect()
+                    synchronized(lock) {
+                        if (connection === conn) connection = null
+                    }
+                }
+
+                reconnects++
+                val backoff = (500L shl reconnects.coerceAtMost(5)).coerceAtMost(MAX_RECONNECT_DELAY_MS)
+                delay(backoff)
+            }
+        } catch (e: CancellationException) {
+            IptvRecorderLog.line("stopped by the user")
+        } catch (e: Exception) {
+            failure = e
+        } finally {
+            synchronized(lock) {
+                // This run is still the current one (`start` sets run = ++generation). A newer
+                // recording would have bumped `generation`, which is the only case to skip:
+                // stopping by hand no longer bumps it, so a manual stop still publishes.
+                if (generation == run) {
+                    error = failure?.message ?: failure?.javaClass?.simpleName
+                    recording = false
+                    recordingHls = false
+                    job = null
+                    val size = runCatching { Files.size(file) }.getOrDefault(0L)
+                    IptvRecorderLog.line(
+                        "stopped failure=${error ?: "none"} hls=$hlsSwitched bytes=$size",
+                    )
+                    if (failure != null && size == 0L) {
+                        runCatching { Files.deleteIfExists(file) }
+                        IptvRecordingMetaStore.delete(file)
+                        if (activeFile == file) activeFile = null
+                    } else {
+                        IptvRecordingMetaStore.finish(
+                            file,
+                            if (failure == null) IptvRecordingMeta.DONE else IptvRecordingMeta.FAILED,
+                        )
+                    }
+                    // The recording is complete: copy the media up and mark it finished so the TV
+                    // and phone can play it.
+                    if (size > 0L) {
+                        publishToShare(
+                            name = activeName.ifBlank { file.fileName.toString() },
+                            file = file,
+                            startedAtMs = startedAtMs,
+                            status = if (failure == null) "DONE" else "FAILED",
+                            media = file,
+                            channelName = activeChannelName,
+                        )
+                    }
                 }
             }
-            return true
         }
     }
 
-    fun start(name: String, url: String, headers: Map<String, String>) {
-        synchronized(lock) {
-            if (recording) return
-            val file = newFile(name, url)
-            error = null
-            notice = null
-            activeFile = file
-            activeName = name
-            startedAtMs = System.currentTimeMillis()
-            sourceUrl = url
-            sourceHeaders = headers
-            stopped = false
-            playerRecorder = null
-            recording = true
-            val token = ++generation
-            job = scope.launch { runHttp(file, url, headers, token, append = false) }
-        }
-    }
-
-    /**
-     * The player showing [playingUrl] is gone (channel changed, playback failed, or the Live TV
-     * screen was closed). Keep the recording going from the network and append to the same file.
-     */
-    fun onPlaybackChanged(playingUrl: String?) {
-        if (playingUrl != null && playingUrl == sourceUrl) return
-        synchronized(lock) {
-            if (!recording || playerRecorder == null) return
-            detachPlayerToHttp("Playback ended; recording continues in the background.")
-        }
-    }
-
-    /**
-     * The player surface was rebuilt (for example when entering full screen or retrying). The old
-     * mpv handle stopped its stream recording, so continue through the network on the same file.
-     */
-    fun onPlayerControllerChanged(controller: PlayerEngineController?) {
-        val native = unwrap(controller) ?: return
-        synchronized(lock) {
-            if (!recording || playerRecorder == null || playerRecorder === native) return
-            detachPlayerToHttp("Playback moved; recording continues in the background.")
-        }
-    }
-
-    /** Called when the Live TV screen leaves composition. */
-    fun onScreenClosed() {
-        onPlaybackChanged(null)
-    }
-
-    private fun detachPlayerToHttp(reason: String?) {
-        val native = playerRecorder ?: return
-        native.setStreamRecord(null)
-        playerRecorder = null
-        val file = activeFile ?: return
-        val url = sourceUrl
-        val headers = sourceHeaders
-        val token = ++generation
-        notice = reason
-        job?.cancel()
-        job = scope.launch {
-            // Give mpv a moment to close its file, then continue the same recording.
-            delay(2_000)
-            runHttp(file, url, headers, token, append = true)
-        }
-    }
-
-    fun stop() {
-        synchronized(lock) {
-            stopped = true
-            generation++
-            connection?.let { runCatching { it.disconnect() } }
-            connection = null
-            playerRecorder?.let { it.setStreamRecord(null) }
-            playerRecorder = null
-            job?.cancel()
-            job = null
-            recording = false
-            notice = null
-        }
-    }
-
-    // ------------------------------------------------------------------ network recording
-
-    private suspend fun runHttp(
+    /** Follows an HLS playlist into the same file, using the shared segment recorder. */
+    private suspend fun recordHls(
+        run: Long,
         file: Path,
-        startUrl: String,
+        url: String,
         headers: Map<String, String>,
-        token: Int,
-        append: Boolean,
     ) {
-        var reconnects = 0
         try {
-            openOutput(file, append).use { output ->
-                if (startUrl.looksLikeHls()) {
-                    recordHls(startUrl, headers, output, token)
-                    return
-                }
-                var lastFlush = 0L
-                while (active(token)) {
-                    var opened: HttpURLConnection? = null
-                    try {
-                        val conn = openConnection(startUrl, headers)
-                        opened = conn
-                        val finalUrl = conn.url?.toString().orEmpty()
-                        val contentType = conn.contentType.orEmpty().lowercase(Locale.ROOT)
-                        if (finalUrl.looksLikeHls() ||
-                            contentType.contains("mpegurl") ||
-                            contentType.contains("x-mpegurl")
-                        ) {
-                            runCatching { conn.inputStream.close() }
-                            recordHls(finalUrl.ifBlank { startUrl }, headers, output, token)
-                            return
-                        }
-                        if (contentType.contains("text/html") || contentType.contains("application/json")) {
-                            error = "The provider returned a web page instead of the channel. " +
-                                "Check that the channel plays and that your account allows another connection."
-                            return
-                        }
-
-                        val input = BufferedInputStream(conn.inputStream)
-                        try {
-                            val buffer = ByteArray(256 * 1024)
-                            var read = input.read(buffer)
-                            if (read > 0 && looksLikePlaylist(buffer, read)) {
-                                val text = buildString {
-                                    append(String(buffer, 0, read, StandardCharsets.UTF_8))
-                                    append(input.readBytes().toString(StandardCharsets.UTF_8))
-                                }
-                                recordHls(finalUrl.ifBlank { startUrl }, headers, output, token, text)
-                                return
-                            }
-                            if (read > 0 && looksLikeWebPage(buffer, read)) {
-                                error = "The provider returned a web page instead of the channel. " +
-                                    "Check that the channel plays and that your account allows another connection."
-                                return
-                            }
-
-                            var received = 0L
-                            while (read >= 0 && active(token)) {
-                                if (read > 0) {
-                                    output.write(buffer, 0, read)
-                                    received += read
-                                    if (notice != null) notice = null
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastFlush >= 1_000L) {
-                                        output.flush()
-                                        lastFlush = now
-                                    }
-                                }
-                                read = input.read(buffer)
-                            }
-                            output.flush()
-                            if (!active(token)) return
-                            if (received == 0L) {
-                                reconnects++
-                                notice = "The provider sent nothing; reconnecting…"
-                                delay(backoff(reconnects))
-                            } else {
-                                // Live streams end only when the provider closes the connection.
-                                // Reopen and append, so a short drop doesn't end the recording.
-                                reconnects = 0
-                                notice = "The provider closed the stream; reconnecting…"
-                                delay(800)
-                            }
-                        } finally {
-                            runCatching { input.close() }
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (!active(token)) return
-                        reconnects++
-                        notice = "Connection lost (${friendly(e)}); reconnecting…"
-                        delay(backoff(reconnects))
-                    } finally {
-                        opened?.let { closeConnection(it) }
+            recordHlsStream(
+                playlistUrl = url,
+                file = file,
+                headers = headers,
+                requestBody = ::httpGetTextForRecording,
+                segmentBody = ::httpOpenForRecording,
+            )
+            synchronized(lock) {
+                if (generation == run) {
+                    error = null
+                    recording = false
+                    recordingHls = false
+                    job = null
+                    IptvRecorderLog.line("hls recording finished, ${runCatching { Files.size(file) }.getOrDefault(0L)} bytes")
+                    IptvRecordingMetaStore.finish(file, IptvRecordingMeta.DONE)
+                    // HLS ends through this path rather than the capture loop's finally block.
+                    if (runCatching { Files.size(file) }.getOrDefault(0L) > 0L) {
+                        publishToShare(
+                            name = activeName.ifBlank { file.fileName.toString() },
+                            file = file,
+                            startedAtMs = startedAtMs,
+                            status = "DONE",
+                            media = file,
+                            channelName = activeChannelName,
+                        )
                     }
                 }
             }
         } catch (e: CancellationException) {
-            throw e
+            IptvRecorderLog.line("hls stopped by the user")
+            IptvRecordingMetaStore.finish(file, IptvRecordingMeta.DONE)
+            // A user stop still leaves a complete file: publish it so the share is not left
+            // showing this recording as still running.
+            synchronized(lock) {
+                if (generation == run) {
+                    error = null
+                    recording = false
+                    recordingHls = false
+                    job = null
+                }
+            }
+            if (runCatching { Files.size(file) }.getOrDefault(0L) > 0L) {
+                publishToShare(
+                    name = activeName.ifBlank { file.fileName.toString() },
+                    file = file,
+                    startedAtMs = startedAtMs,
+                    status = "DONE",
+                    media = file,
+                    channelName = activeChannelName,
+                )
+            }
         } catch (e: Exception) {
-            if (active(token)) {
-                notice = null
-                error = friendly(e)
-            }
-        } finally {
-            finish(token, file)
-        }
-    }
-
-    private suspend fun recordHls(
-        startUrl: String,
-        headers: Map<String, String>,
-        output: OutputStream,
-        token: Int,
-        firstText: String? = null,
-    ) {
-        var playlistUrl = startUrl
-        var text = firstText
-
-        while (active(token) && text == null) {
-            notice = "Waiting for the channel's HLS playlist…"
-            text = fetchTextSafely(playlistUrl, headers)
-            if (text == null) delay(3_000)
-        }
-        if (text == null) return
-
-        if (HlsRecording.isMaster(text)) {
-            val variant = HlsRecording.pickVariant(text, playlistUrl) ?: run {
-                error = "This channel's HLS playlist has no playable stream."
-                return
-            }
-            playlistUrl = variant
-            var variantText: String? = null
-            while (active(token) && variantText == null) {
-                notice = "Waiting for the channel's HLS playlist…"
-                variantText = fetchTextSafely(playlistUrl, headers)
-                if (variantText == null) delay(3_000)
-            }
-            text = variantText ?: return
-        }
-
-        var firstLoad = true
-        val seen = HashSet<String>()
-        while (active(token)) {
-            val playlist = runCatching { HlsRecording.parse(text.orEmpty(), playlistUrl) }.getOrElse { failure ->
-                notice = "Couldn't read the HLS playlist (${friendly(failure)}); retrying…"
-                delay(3_000)
-                text = fetchTextSafely(playlistUrl, headers)
-                continue
-            }
-            playlist.unsupported?.let {
-                error = it
-                return
-            }
-            val segments = if (firstLoad && !playlist.ended) {
-                HlsRecording.newestWindow(playlist.segments, LIVE_HLS_LEAD_SECONDS)
-            } else {
-                playlist.segments
-            }
-            firstLoad = false
-
-            for (segment in segments) {
-                if (!active(token)) return
-                if (segment.url in seen) continue
-                val data = fetchSegment(segment.url, headers) ?: continue
-                val plain = if (segment.key != null) {
-                    val keyBytes = hlsKey(segment.key.url, headers) ?: continue
-                    runCatching { HlsRecording.decrypt(data, segment.key, keyBytes, segment.sequence) }.getOrElse {
-                        error = "Couldn't decrypt this channel's HLS recording: ${friendly(it)}"
-                        return
-                    }
-                } else {
-                    data
-                }
-                output.write(plain)
-                output.flush()
-                seen += segment.url
-                if (notice != null) notice = null
-            }
-
-            if (playlist.ended) return
-
-            delay((playlist.targetDurationMs / 2).coerceIn(1_000L, 6_000L))
-            var refreshed: String? = null
-            while (active(token) && refreshed == null) {
-                refreshed = fetchTextSafely(playlistUrl, headers)
-                if (refreshed == null) {
-                    notice = "Recording is waiting for the provider's HLS playlist; retrying…"
-                    delay(3_000)
+            synchronized(lock) {
+                if (generation == run) {
+                    error = e.message ?: e.javaClass.simpleName
+                    recording = false
+                    recordingHls = false
+                    job = null
+                    IptvRecorderLog.line("hls failed: ${e.message}")
+                    IptvRecordingMetaStore.finish(file, IptvRecordingMeta.FAILED)
                 }
             }
-            text = refreshed ?: return
         }
     }
 
-    private fun fetchSegment(url: String, headers: Map<String, String>): ByteArray? {
-        for (attempt in 0 until 3) {
-            try {
-                return fetchBytes(url, headers)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                if (attempt < 2) Thread.sleep(1_000L * (attempt + 1))
-            }
-        }
-        return null
+    private fun isHlsResponse(contentType: String?, input: BufferedInputStream): Boolean {
+        val type = contentType.orEmpty().lowercase(Locale.ROOT)
+        if ("mpegurl" in type || "m3u" in type) return true
+        input.mark(HLS_PREFIX_BYTES)
+        val prefix = ByteArray(HLS_PREFIX_BYTES)
+        val count = input.read(prefix)
+        input.reset()
+        if (count <= 0) return false
+        return String(prefix, 0, count, Charsets.UTF_8)
+            .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+            .startsWith("#EXTM3U", ignoreCase = true)
     }
 
-    private fun hlsKey(url: String, headers: Map<String, String>): ByteArray? {
-        synchronized(hlsKeys) { hlsKeys[url] }?.let { return it }
-        return runCatching { fetchBytes(url, headers) }
-            .getOrNull()
-            ?.also { synchronized(hlsKeys) { hlsKeys[url] = it } }
-    }
-
-    private fun fetchTextSafely(url: String, headers: Map<String, String>): String? =
-        runCatching { fetchText(url, headers) }.getOrNull()
-
-    private fun fetchText(url: String, headers: Map<String, String>): String {
-        val conn = openConnection(url, headers)
-        return try {
-            conn.inputStream.use { it.readBytes().toString(StandardCharsets.UTF_8) }
-        } finally {
-            closeConnection(conn)
-        }
-    }
-
-    private fun fetchBytes(url: String, headers: Map<String, String>): ByteArray {
-        val conn = openConnection(url, headers)
-        return try {
-            conn.inputStream.use { it.readBytes() }
-        } finally {
-            closeConnection(conn)
-        }
-    }
-
-    private fun openConnection(rawUrl: String, headers: Map<String, String>): HttpURLConnection {
-        var current = URI.create(rawUrl)
-        repeat(MAX_REDIRECTS + 1) {
-            val conn = current.toURL().openConnection() as HttpURLConnection
-            conn.instanceFollowRedirects = false
-            conn.connectTimeout = CONNECT_TIMEOUT_MS
-            conn.readTimeout = READ_TIMEOUT_MS
-            headers.forEach { (key, value) -> if (key.isNotBlank()) conn.setRequestProperty(key, value) }
-            if (headers.keys.none { it.equals("User-Agent", true) }) {
-                conn.setRequestProperty("User-Agent", USER_AGENT)
-            }
-            val status = conn.responseCode
-            if (status in 300..399) {
-                val location = conn.getHeaderField("Location")
-                conn.disconnect()
-                if (location.isNullOrBlank()) throw IOException("HTTP $status without a Location header")
-                current = runCatching { current.resolve(location.trim()) }
-                    .getOrElse { throw IOException("HTTP $status with an invalid Location header") }
-                return@repeat
-            }
-            if (status !in 200..299) {
-                conn.disconnect()
-                throw HttpStatusException(status)
-            }
-            connection = conn
-            return conn
-        }
-        throw IOException("Too many redirects")
-    }
-
-    private fun closeConnection(conn: HttpURLConnection) {
-        runCatching { conn.disconnect() }
-        if (connection === conn) connection = null
-    }
-
-    private fun openOutput(file: Path, append: Boolean): OutputStream {
-        val options = if (append) {
-            arrayOf(StandardOpenOption.CREATE, StandardOpenOption.APPEND, StandardOpenOption.WRITE)
-        } else {
-            arrayOf(
-                StandardOpenOption.CREATE,
-                StandardOpenOption.TRUNCATE_EXISTING,
-                StandardOpenOption.WRITE,
-            )
-        }
-        var last: Exception? = null
-        repeat(6) {
-            try {
-                return BufferedOutputStream(Files.newOutputStream(file, *options), 256 * 1024)
-            } catch (e: Exception) {
-                last = e
-                // On Windows mpv can still hold the file for a moment after stream-record is cleared.
-                Thread.sleep(500)
-            }
-        }
-        throw last ?: IOException("Couldn't open the recording file")
-    }
-
-    private fun finish(token: Int, file: Path) {
+    fun stop() {
+        val activeConnection: HttpURLConnection?
+        val activeJob: Job?
         synchronized(lock) {
-            if (token != generation) return
+            activeConnection = connection
+            connection = null
+            activeJob = job
             recording = false
-            playerRecorder = null
-            notice = null
-            if (error != null && runCatching { Files.size(file) }.getOrDefault(0L) == 0L) {
-                runCatching { Files.deleteIfExists(file) }
-                if (activeFile == file) activeFile = null
-            }
+            recordingHls = false
         }
+        IptvRecorderLog.line("stop requested")
+        activeConnection?.disconnect()
+        // Cancelling runs the capture loop's finally block, which is where the finished file is
+        // published. `generation` is deliberately not bumped here: doing so made that guard fail,
+        // so a manually stopped recording never reached the share and stayed "recording now".
+        activeJob?.cancel()
     }
 
-    private fun active(token: Int): Boolean = !stopped && token == generation
+    private class PermanentRecordingException(message: String) : IOException(message)
 
-    private fun newFile(name: String, url: String): Path {
-        val safeName = name
-            .replace(Regex("""[^A-Za-z0-9._ -]"""), "_")
-            .trim()
-            .take(60)
-            .ifBlank { "recording" }
-        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        val extension = if (url.substringBefore('?').endsWith(".mp4", ignoreCase = true)) "mp4" else "ts"
-        var file = directory.resolve("$safeName-$stamp.$extension")
-        var number = 2
-        while (Files.exists(file)) {
-            file = directory.resolve("$safeName-$stamp-$number.$extension")
-            number++
-        }
-        return file
-    }
-
-    private fun String.looksLikeHls(): Boolean =
-        substringBefore('?').endsWith(".m3u8", ignoreCase = true) || contains(".m3u8", ignoreCase = true)
-
-    private fun looksLikePlaylist(buffer: ByteArray, count: Int): Boolean {
-        val text = String(buffer, 0, count.coerceAtMost(4 * 1024), StandardCharsets.UTF_8)
-            .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-        return text.startsWith("#EXTM3U")
-    }
-
-    private fun looksLikeWebPage(buffer: ByteArray, count: Int): Boolean {
-        val text = String(buffer, 0, count.coerceAtMost(4 * 1024), StandardCharsets.UTF_8)
-            .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-            .lowercase(Locale.ROOT)
-        return text.startsWith("<!doctype") || text.startsWith("<html") ||
-            (text.startsWith("{") && ("\"error\"" in text || "\"message\"" in text))
-    }
-
-    private fun unwrap(controller: PlayerEngineController?): NativePlayerController? {
-        val raw = (controller as? AutoSyncMpvEngineController)?.base ?: controller
-        return raw as? NativePlayerController
-    }
-
-    private fun backoff(attempt: Int): Long =
-        (1_000L shl attempt.coerceIn(0, 4)).coerceAtMost(MAX_BACKOFF_MS)
-
-    private fun friendly(error: Throwable): String = when (error) {
-        is HttpStatusException -> when (error.status) {
-            401, 403 -> "The provider refused the recording (HTTP ${error.status})."
-            else -> "The provider answered HTTP ${error.status}."
-        }
-        is java.net.SocketTimeoutException -> "The provider stopped sending data."
-        else -> error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
-    }
-
-    private class HttpStatusException(val status: Int) : IOException("HTTP $status")
+    private const val HLS_PREFIX_BYTES = 64
+    private const val MAX_EMPTY_RESPONSES = 5
+    private const val MAX_RECONNECT_DELAY_MS = 10_000L
 }

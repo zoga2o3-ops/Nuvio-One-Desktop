@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronLeft
@@ -59,13 +60,13 @@ import androidx.compose.ui.unit.sp
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
+import com.nuvio.app.core.ui.NuvioDesktopVerticalScrollbar
 
 private val guideChannelColumn = 232.dp
 private val guideRowHeight = 84.dp
-private val guideMinuteWidth = 4.dp
-private const val HOURS_BACK = 6
-private const val HOURS_FORWARD = 18
-private const val HALF_HOUR_MS = 30 * 60 * 1000L
+private const val HOURS_BACK = EpgHoursBack
+private const val HOURS_FORWARD = EpgHoursForward
+private const val HALF_HOUR_MS = EpgHalfHourMs
 
 /**
  * TiviMate-style EPG: group rail, scrollable 24-hour timeline (drag, wheel or the
@@ -78,6 +79,9 @@ internal fun IptvGuidePane(
     channels: List<LiveChannel>,
     programs: Map<String, List<EpgProgram>>,
     groups: List<String>,
+    sourceGroups: List<Pair<String, Pair<String, List<String>>>>,
+    collapsedSources: List<String>,
+    onToggleSource: (String) -> Unit,
     groupCounts: Map<String, Int>,
     selectedGroup: String,
     onGroupSelect: (String) -> Unit,
@@ -94,13 +98,13 @@ internal fun IptvGuidePane(
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val pxPerMinute = with(density) { guideMinuteWidth.toPx() }
-    val rangeStart = floorToHalfHour(now) - HOURS_BACK * 60 * 60 * 1000L
-    val rangeEnd = floorToHalfHour(now) + HOURS_FORWARD * 60 * 60 * 1000L
-    val totalMinutes = (rangeEnd - rangeStart) / 60_000f
-    val totalWidthPx = totalMinutes * pxPerMinute
+    val geometry = EpgGeometry.around(now, with(density) { EpgMinuteWidth.toPx() })
+    val pxPerMinute = geometry.pxPerMinute
+    val rangeStart = geometry.rangeStart
+    val rangeEnd = geometry.rangeEnd
+    val totalWidthPx = geometry.totalWidthPx
     val totalWidth = with(density) { totalWidthPx.toDp() }
-    val nowPx = ((now - rangeStart) / 60_000f) * pxPerMinute
+    val nowPx = geometry.xOf(now)
 
     var offsetPx by remember { mutableStateOf(0f) }
     var viewportPx by remember { mutableStateOf(0f) }
@@ -116,6 +120,7 @@ internal fun IptvGuidePane(
     }
 
     val listState = rememberLazyListState()
+    val groupListState = rememberLazyListState()
     var didInitialChannelScroll by remember { mutableStateOf(false) }
     LaunchedEffect(selectedChannel?.key, channels.size) {
         if (didInitialChannelScroll || channels.isEmpty()) return@LaunchedEffect
@@ -142,8 +147,14 @@ internal fun IptvGuidePane(
                     Text("${channels.size}", fontSize = 10.sp, color = IptvDim)
                 }
             }
-            LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                items(groups, key = { it }) { group ->
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = groupListState,
+                modifier = Modifier.fillMaxSize().padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                val builtInGroups = groups.filter { it in setOf("Favorites", "Recent", "All") }
+                items(builtInGroups, key = { "builtin:$it" }) { group ->
                     val active = group == selectedGroup
                     Row(
                         Modifier.fillMaxWidth()
@@ -158,7 +169,7 @@ internal fun IptvGuidePane(
                             group,
                             fontSize = 13.sp,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (active) IptvText else IptvMuted,
+                            color = if (active) IptvText else IptvText.copy(alpha = 0.78f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
@@ -170,6 +181,65 @@ internal fun IptvGuidePane(
                         }
                     }
                 }
+                sourceGroups.forEach { (sourceId, sourceInfo) ->
+                    val (sourceName, sourceGroupNames) = sourceInfo
+                    item(key = "source:$sourceId") {
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clip(RoundedCornerShape(7.dp))
+                                .clickable { onToggleSource(sourceId) }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                if (sourceId in collapsedSources) "▸" else "▾",
+                                color = IptvAccent,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(end = 7.dp),
+                            )
+                            Text(
+                                sourceName,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = IptvText.copy(alpha = 0.72f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (sourceId !in collapsedSources) {
+                        items(sourceGroupNames.filter { it in groups }, key = { "${sourceId}:$it" }) { group ->
+                            val active = group == selectedGroup
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .padding(start = 14.dp, end = 8.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(if (active) IptvAccent.copy(alpha = 0.14f) else Color.Transparent)
+                                    .clickable { onGroupSelect(group) }
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    group,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (active) IptvText else IptvText.copy(alpha = 0.78f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (settings.showGroupCounts) {
+                                    groupCounts[group]?.let { Text("$it", fontSize = 10.sp, color = IptvDim) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            NuvioDesktopVerticalScrollbar(
+                state = groupListState,
+                modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+            )
             }
         }
 
@@ -268,7 +338,8 @@ internal fun IptvGuidePane(
 
                 androidx.compose.material3.HorizontalDivider(color = IptvBorderSoft)
 
-                LazyColumn(state = listState, modifier = Modifier.weight(1f)) {
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                LazyColumn(state = listState, modifier = Modifier.fillMaxSize().padding(end = 9.dp)) {
                     items(channels, key = { it.key }) { channel ->
                         GuideRow(
                             channel = channel,
@@ -299,6 +370,11 @@ internal fun IptvGuidePane(
                             )
                         }
                     }
+                }
+                NuvioDesktopVerticalScrollbar(
+                    state = listState,
+                    modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+                )
                 }
             }
 
@@ -560,7 +636,7 @@ private fun GuidePreview(
                     onClick = onRecord,
                 )
                 GuideActionPill(
-                    if (favorite) "Favourited" else "Favourite",
+                    if (favorite) "Favorited" else "Favorite",
                     Icons.Filled.Star,
                     primary = false,
                     tint = if (favorite) IptvStar else IptvText,
@@ -583,13 +659,8 @@ private fun GuideLivePreview(channel: LiveChannel, modifier: Modifier) {
     }
 
     LaunchedEffect(controller, channel.url) {
-        val sourceUrl = if (StalkerLinks.isStalker(channel.url)) {
-            StalkerLinks.resolveOnIo(channel.url)
-        } else {
-            channel.url
-        }
         controller.attach(
-            sourceUrl = sourceUrl,
+            sourceUrl = channel.url,
             sourceHeaders = channel.headers,
             sourceAudioUrl = null,
             playWhenReady = true,
@@ -689,9 +760,6 @@ private fun GuideActionPill(
         )
     }
 }
-
-private fun floorToHalfHour(timestamp: Long): Long =
-    (timestamp / HALF_HOUR_MS) * HALF_HOUR_MS
 
 private fun channelTileColor(name: String): Color {
     val palette = listOf(

@@ -61,8 +61,10 @@ class DesktopCacheTest {
 
     private fun deleteRecursively(path: Path) {
         if (!Files.exists(path)) return
-        Files.walk(path).use { stream ->
-            stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+        // Close the Windows directory handle before deleting any walked paths.
+        val paths = Files.walk(path).use { stream ->
+            stream.sorted(Comparator.reverseOrder()).toList()
         }
+        paths.forEach(Files::deleteIfExists)
     }
 }

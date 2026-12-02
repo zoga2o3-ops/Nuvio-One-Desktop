@@ -383,6 +383,7 @@ let state = {
   selectedSubtitleOptionId: "",
   addonSubtitleItems: [],
   isLoadingAddonSubtitles: false,
+  isLiveStream: false,
   selectedAddonSubtitleId: "",
   useCustomSubtitles: false,
   subtitleDelayMs: 0,
@@ -1432,7 +1433,10 @@ const renderSubtitleSelectionRails = () => {
   languages.forEach(appendSubtitleLanguageRow);
   addonSubtitleList.textContent = "";
   const activeOptions = options.filter(option => option.languageKey === activeSubtitleLanguageKey);
-  if (activeSubtitleLanguageKey === "__off__") {
+  if (state.isLiveStream && options.length === 0) {
+    // A live channel has no title for add-ons to match, so offering a fetch would do nothing.
+    appendSubtitleOptionsEmptyState("No subtitles on this channel");
+  } else if (activeSubtitleLanguageKey === "__off__") {
     appendSubtitleOptionsEmptyState(state.noneLabel || "None");
   } else if (activeOptions.length > 0) {
     activeOptions.forEach(appendSubtitleOptionRow);

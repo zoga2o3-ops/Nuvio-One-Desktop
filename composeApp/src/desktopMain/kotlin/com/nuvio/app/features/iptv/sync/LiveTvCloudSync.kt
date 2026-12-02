@@ -5,6 +5,8 @@ import com.nuvio.app.core.auth.AuthState
 import com.nuvio.app.core.network.ServerConfigurationRepository
 import com.nuvio.app.core.network.SupabaseProvider
 import com.nuvio.app.core.storage.DesktopStorage
+import com.nuvio.app.features.iptv.IptvFavoritesStore
+import com.nuvio.app.features.iptv.IptvSettingsStore
 import com.nuvio.app.features.iptv.IptvSourceStore
 import com.nuvio.app.features.iptv.sync.LiveTvMerge.str
 import io.github.jan.supabase.auth.auth
@@ -116,9 +118,10 @@ internal object LiveTvCloudSync {
         when {
             auth is AuthState.Authenticated && !auth.isAnonymous -> {
                 userId = auth.userId
-                val on = isEnabled(auth.userId)
-                _state.value = _state.value.copy(signedIn = true, email = auth.email, enabled = on)
                 mutex.withLock {
+                    prepareForAccount(auth.userId)
+                    val on = isEnabled(auth.userId)
+                    _state.value = _state.value.copy(signedIn = true, email = auth.email, enabled = on)
                     if (on) reconcileAndReport(auth.userId) else decideFirstTime(auth.userId, explicit = false)
                 }
             }
@@ -307,6 +310,54 @@ internal object LiveTvCloudSync {
     }
 
     fun clearMessage() { _state.value = _state.value.copy(message = null) }
+
+    // ------------------------------------------------------------------ accounts
+
+    /**
+     * The Live TV setup on this computer belongs to the account that was signed in when it was
+     * made. Signing in to a different account never combines the two: the previous account's setup
+     * is set aside under its own id, and this account starts from its own set-aside copy (or empty)
+     * and its cloud copy. Called under the mutex, before anything is decided for the new account.
+     */
+    private fun prepareForAccount(uid: String) {
+        val owner = store.getString(KEY_OWNER_USER)
+        if (owner == null) {
+            store.putString(KEY_OWNER_USER, uid)
+            return
+        }
+        if (owner == uid) return
+        // Set the previous account's setup aside first; if that fails, leave everything as it is.
+        val setAside = runCatching {
+            Files.createDirectories(accountsDir())
+            Files.writeString(accountFile(owner), LiveTvSyncLocal.exportForSync().toString())
+            IptvSourceStore.setOwnerOnly(accountFile(owner))
+        }.isSuccess
+        if (!setAside) return
+
+        val incoming = runCatching {
+            if (Files.isRegularFile(accountFile(uid))) LiveTvMerge.parse(Files.readString(accountFile(uid))) else null
+        }.getOrNull()
+        val empty = JsonObject(emptyMap())
+        applying = true
+        try {
+            apply(incoming ?: empty)
+            if (incoming == null) {
+                // Nothing of this account's on this computer yet: clear what the other account left.
+                IptvFavoritesStore.save(emptySet())
+                IptvSettingsStore.save(
+                    IptvSettingsStore.load().copy(hiddenGroups = emptyList(), customGroupOrder = emptyList()),
+                )
+            }
+        } finally {
+            applying = false
+        }
+        store.putString(KEY_OWNER_USER, uid)
+    }
+
+    private fun accountsDir() = IptvSourceStore.dataDir().resolve("livetv-accounts")
+
+    private fun accountFile(uid: String) =
+        accountsDir().resolve(uid.filter { it.isLetterOrDigit() || it == '-' } + ".json")
 
     // ------------------------------------------------------------------ deciding and syncing
 
@@ -545,6 +596,7 @@ internal object LiveTvCloudSync {
     private const val KEY_ENABLED = "enabled_"
     private const val KEY_DECLINED = "declined_"
     private const val KEY_BASE_USER = "base_user"
+    private const val KEY_OWNER_USER = "owner_user"
     private const val KEY_LAST_SYNC = "last_sync"
     private const val KEY_LOCAL_HASH = "local_hash"
     private const val KEY_DEVICE_ID = "device_id"

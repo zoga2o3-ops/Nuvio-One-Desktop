@@ -84,7 +84,95 @@ internal object SportsSettings {
         val valid = value.intersect(known).ifEmpty { known }
         store.putString("enabledSports", valid.joinToString("\n"))
     }
+
+    fun reminders(): List<SportsReminder> = store.getString("reminders").orEmpty().lineSequence()
+        .mapNotNull { line ->
+            val p = line.split('\u001F', limit = 4)
+            val id = p.getOrNull(0)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+            val title = runCatching {
+                String(java.util.Base64.getUrlDecoder().decode(p.getOrElse(1) { "" }), Charsets.UTF_8)
+            }.getOrDefault("Game")
+            val start = p.getOrNull(2)?.toLongOrNull() ?: return@mapNotNull null
+            SportsReminder(id, title, start, p.getOrNull(3)?.toBooleanStrictOrNull())
+        }.toList()
+
+    fun saveReminders(reminders: List<SportsReminder>) {
+        store.putString("reminders", reminders.joinToString("\n") { reminder ->
+            val title = java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(reminder.title.toByteArray(Charsets.UTF_8))
+            "${reminder.eventId}\u001F$title\u001F${reminder.startMs}\u001F${reminder.autoSwitch ?: ""}"
+        })
+    }
+
+    fun remindersAutoSwitch(): Boolean = store.getBoolean("remindersAutoSwitch") ?: false
+    fun setRemindersAutoSwitch(value: Boolean) = store.putBoolean("remindersAutoSwitch", value)
+
+    fun toggleReminder(event: SportsEvent, now: Long = System.currentTimeMillis()): List<SportsReminder> {
+        val current = reminders().filter { it.startMs >= now - 3 * 60 * 60_000L }
+        val next = if (current.any { it.eventId == event.id }) current.filterNot { it.eventId == event.id }
+        else current + SportsReminder(event.id, event.title, event.startEpochMs ?: now)
+        saveReminders(next)
+        return next
+    }
+
+    fun setReminderAutoSwitch(event: SportsEvent, enabled: Boolean): List<SportsReminder> {
+        val current = reminders()
+        val next = if (current.any { it.eventId == event.id }) {
+            current.map { if (it.eventId == event.id) it.copy(autoSwitch = enabled) else it }
+        } else {
+            current + SportsReminder(event.id, event.title, event.startEpochMs ?: System.currentTimeMillis(), enabled)
+        }
+        saveReminders(next)
+        return next
+    }
+
+    fun pickedChannel(eventId: String): String? = store.getString("pickedChannel:$eventId")
+    fun pickChannel(eventId: String, channelKey: String?) = store.putString("pickedChannel:$eventId", channelKey)
+    fun teamChannel(teamId: String?): String? = teamId?.let { loadChannelMap("teamChannels")[it] }
+    fun leagueChannel(leagueId: String?): String? = leagueId?.let { loadChannelMap("leagueChannels")[it] }
+    fun setTeamChannel(teamId: String, channelKey: String) = saveChannelMap("teamChannels", teamId, channelKey)
+    fun setLeagueChannel(leagueId: String, channelKey: String) = saveChannelMap("leagueChannels", leagueId, channelKey)
+
+    private fun loadChannelMap(key: String): Map<String, String> = store.getString(key).orEmpty().lineSequence()
+        .mapNotNull { line ->
+            val p = line.split('\u001F', limit = 2)
+            val id = p.getOrNull(0)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+            val channel = p.getOrNull(1)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+            val decoded = runCatching { String(java.util.Base64.getUrlDecoder().decode(id), Charsets.UTF_8) }.getOrNull()
+                ?: return@mapNotNull null
+            decoded to channel
+        }.toMap()
+
+    private fun saveChannelMap(key: String, id: String, channelKey: String) {
+        val map = loadChannelMap(key) + (id to channelKey)
+        store.putString(key, map.entries.joinToString("\n") { (entryId, channel) ->
+            "${java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(entryId.toByteArray(Charsets.UTF_8))}\u001F$channel"
+        })
+    }
+    fun isBlocked(eventId: String, channelKey: String): Boolean = channelKey in
+        (store.getStringSet("blockedChannels:$eventId") ?: emptySet())
+
+    fun blockedChannels(eventId: String): Set<String> = store.getStringSet("blockedChannels:$eventId") ?: emptySet()
+
+    fun blockChannel(eventId: String, channelKey: String) {
+        val next = (store.getStringSet("blockedChannels:$eventId") ?: emptySet()) + channelKey
+        store.putStringSet("blockedChannels:$eventId", next)
+        if (pickedChannel(eventId) == channelKey) pickChannel(eventId, null)
+    }
+
+    fun unblockChannel(eventId: String, channelKey: String) {
+        val next = blockedChannels(eventId) - channelKey
+        if (next.isEmpty()) store.remove("blockedChannels:$eventId")
+        else store.putStringSet("blockedChannels:$eventId", next)
+    }
 }
+
+internal data class SportsReminder(
+    val eventId: String,
+    val title: String,
+    val startMs: Long,
+    val autoSwitch: Boolean? = null,
+)
 
 /** The channel regions offered in Sports settings, with the tags that mark them in channel names. */
 internal val SportsChannelRegions: List<Pair<String, List<String>>> = listOf(

@@ -76,4 +76,27 @@ class SimklHistoryPushGuardTest {
         assertTrue(pushed.any { it.type == "movie" })
         assertTrue(pushed.any { it.season == 2 && it.episode == 6 })
     }
+
+    @Test
+    fun `a series marked together with its episodes is an explicit completion`() {
+        val series = simklExplicitlyCompletedSeries(
+            listOf(
+                mark("series"),
+                mark("series", season = 1, episode = 1),
+                mark("series", season = 1, episode = 2),
+            ),
+        )
+
+        assertEquals(1, series.size)
+        assertEquals(null, series.single().episode)
+    }
+
+    @Test
+    fun `an automatic series mark on its own never moves Simkl to Completed`() {
+        assertTrue(simklExplicitlyCompletedSeries(listOf(mark("series"))).isEmpty())
+        assertTrue(
+            simklExplicitlyCompletedSeries(listOf(mark("series", season = 3, episode = 4))).isEmpty(),
+        )
+        assertTrue(simklExplicitlyCompletedSeries(listOf(mark("movie"))).isEmpty())
+    }
 }

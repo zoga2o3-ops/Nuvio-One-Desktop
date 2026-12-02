@@ -43,6 +43,22 @@
 
     <Media Id="1" Cabinet="Data.cab" EmbedCab="yes" />
 
+    <!--
+      "Run Nuvio One" on the finished page. WixUI's ExitDialog shows a checkbox when
+      WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT is set; clicking Finish then publishes LaunchNuvioOne.
+      The exe path is built by a custom action rather than a Property value, because a set-property
+      CustomAction is the only form where [INSTALLDIR] is actually resolved.
+    -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Run Nuvio One" />
+    <CustomAction Id="JpSetLaunchTarget"
+                  Property="WixShellExecTarget"
+                  Value="[INSTALLDIR]$(var.JpAppName).exe" />
+    <CustomAction Id="LaunchNuvioOne"
+                  BinaryKey="WixCA"
+                  DllEntry="WixShellExec"
+                  Impersonate="yes"
+                  Return="ignore" />
+
     <Upgrade Id="$(var.JpProductUpgradeCode)">
       <UpgradeVersion
         OnlyDetect="$(var.JpUpgradeVersionOnlyDetectUpgrade)"
@@ -65,8 +81,17 @@
     <CustomAction Id="JpDisallowDowngrade" Error="!(loc.DowngradeErrorMessage)" />
     <?endif?>
 
-    <!-- Nuvio One: jpackage's FindRelatedProductsEx (JDK 21.0.13) calls MsiEnumRelatedProducts with the user's SID, fails with error 87, and then clears JP_UPGRADABLE_FOUND/MIGRATE, so a new MSI installed beside the old one instead of replacing it. Its scheduling is removed below; Windows' own FindRelatedProducts sets the properties. -->
-  
+    <!--
+      jpackage's InstallDirNotEmptyDlg references Binary:JpCaDll, so this copy of main.wxs must
+      declare it. Replacing main.wxs bypasses the default template, which is where it normally lives.
+    -->
+    <Binary Id="JpCaDll" SourceFile="wixhelper.dll"/>
+
+    <!--
+      Declared but never scheduled, on purpose. Windows' own FindRelatedProducts sets
+      JP_UPGRADABLE_FOUND; jpackage's FindRelatedProductsEx fails with error 87 on some machines
+      and then clears the property, which made a new MSI install beside the old copy.
+    -->
     <CustomAction Id="JpFindRelatedProducts" BinaryKey="JpCaDll" DllEntry="FindRelatedProductsEx" />
 
     <!-- Standard required root -->
@@ -100,7 +125,25 @@
     <Icon Id="JpARPPRODUCTICON" SourceFile="$(var.JpIcon)"/>
     <?endif?>
 
-    <UIRef Id="JpUI"/>
+    <UI>
+      <UIRef Id="JpUI"/>
+      <!--
+        Finishing the wizard runs the app if the checkbox was left ticked. The target path is set
+        first, because a Property element cannot resolve [INSTALLDIR] but a set-property action can.
+        "NOT Installed" keeps this from firing on repair or uninstall, and a silent install (/qn)
+        never shows the dialog, so the checkbox stays unset and nothing launches.
+      -->
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="JpSetLaunchTarget"
+               Order="1">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed</Publish>
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="LaunchNuvioOne"
+               Order="2">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed</Publish>
+    </UI>
 
     <InstallExecuteSequence>
       <Custom Action="JpSetARPINSTALLLOCATION" After="CostFinalize">Not Installed</Custom>

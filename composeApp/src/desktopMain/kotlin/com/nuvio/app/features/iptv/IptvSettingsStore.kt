@@ -33,6 +33,8 @@ internal data class IptvSettings(
     val channelSort: String = "provider",
     val customGroupOrder: List<String> = emptyList(),
     val customChannelOrder: Map<String, List<String>> = emptyMap(),
+    /** Group title -> the name you gave it (the TV app's "Rename group"). Empty means the provider's name. */
+    val groupNames: Map<String, String> = emptyMap(),
     // Guide
     val showProgramDetails: Boolean = true,
     val showProgramTimes: Boolean = true,
@@ -71,6 +73,8 @@ internal data class IptvSettings(
     val playlistRefreshHours: Int = 2,
     /** Channels watched most recently, newest first. */
     val recentChannelKeys: List<String> = emptyList(),
+    /** Country codes whose guide the user downloaded to fill in channels without a guide. Desktop only. */
+    val countryGuideCountries: List<String> = emptyList(),
 )
 
 internal object IptvSettingsStore {
@@ -120,6 +124,7 @@ internal object IptvSettingsStore {
             channelSort = o.str("channel_sort") ?: defaults.channelSort,
             customGroupOrder = o.stringList("group_order"),
             customChannelOrder = o.stringListMap("channel_order"),
+            groupNames = o.stringMap("group_names"),
             showProgramDetails = o.bool("show_program_details") ?: defaults.showProgramDetails,
             showProgramTimes = o.bool("show_program_times") ?: defaults.showProgramTimes,
             showNowLine = o.bool("show_now_line") ?: defaults.showNowLine,
@@ -143,6 +148,7 @@ internal object IptvSettingsStore {
             sequentialNumbers = o.bool("sequential_numbers") ?: defaults.sequentialNumbers,
             playlistRefreshHours = o.int("playlist_refresh_hours") ?: defaults.playlistRefreshHours,
             recentChannelKeys = o.stringList("recent_channels"),
+            countryGuideCountries = o.stringList("country_guides"),
         )
     }
 
@@ -179,6 +185,9 @@ internal object IptvSettingsStore {
                         put(group, buildJsonArray { keys.forEach { add(JsonPrimitive(it)) } })
                     }
                 })
+                put("group_names", buildJsonObject {
+                    settings.groupNames.forEach { (group, name) -> put(group, JsonPrimitive(name)) }
+                })
                 put("show_program_details", JsonPrimitive(settings.showProgramDetails))
                 put("show_program_times", JsonPrimitive(settings.showProgramTimes))
                 put("show_now_line", JsonPrimitive(settings.showNowLine))
@@ -202,11 +211,17 @@ internal object IptvSettingsStore {
                 put("sequential_numbers", JsonPrimitive(settings.sequentialNumbers))
                 put("playlist_refresh_hours", JsonPrimitive(settings.playlistRefreshHours))
                 put("recent_channels", buildJsonArray { settings.recentChannelKeys.forEach { add(JsonPrimitive(it)) } })
+                put("country_guides", buildJsonArray { settings.countryGuideCountries.forEach { add(JsonPrimitive(it)) } })
             }
 
     private fun JsonObject.bool(key: String): Boolean? = this[key]?.jsonPrimitive?.booleanOrNull
     private fun JsonObject.stringList(key: String): List<String> =
         this[key]?.jsonArray?.mapNotNull { runCatching { it.jsonPrimitive.content }.getOrNull() }.orEmpty()
+
+    private fun JsonObject.stringMap(key: String): Map<String, String> =
+        this[key]?.jsonObject?.entries?.mapNotNull { (k, v) ->
+            (v as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }?.let { k to it }
+        }?.toMap().orEmpty()
 
     private fun JsonObject.stringListMap(key: String): Map<String, List<String>> =
         this[key]?.jsonObject?.entries?.associate { (group, value) ->

@@ -3,13 +3,23 @@ package com.nuvio.app.features.home
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.MutatePriority
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.stopScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -18,12 +28,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuvio.app.AppScreenTab
+import com.nuvio.app.DesktopSection
+import com.nuvio.app.LocalDesktopSectionNavigation
 import com.nuvio.app.isDesktop
 import com.nuvio.app.core.auth.AuthRepository
 import com.nuvio.app.core.auth.AuthState
@@ -55,6 +73,7 @@ import com.nuvio.app.features.details.SeriesPrimaryAction
 import com.nuvio.app.features.details.seriesPrimaryAction
 import com.nuvio.app.features.home.components.HomeCatalogRowSection
 import com.nuvio.app.features.home.components.HomeContinueWatchingSection
+import com.nuvio.app.features.home.components.HomeLiveTvFavoritesSection
 import com.nuvio.app.features.home.components.HomeEmptyStateCard
 import com.nuvio.app.features.home.components.HomeHeroReservedSpace
 import com.nuvio.app.features.home.components.HomeHeroSection
@@ -174,12 +193,23 @@ fun HomeScreen(
     val effectiveWatchProgressSource = watchProgressUiState.source
     val cloudLibraryUiState by CloudLibraryRepository.uiState.collectAsStateWithLifecycle()
     val networkStatusUiState by NetworkStatusRepository.uiState.collectAsStateWithLifecycle()
+    val desktopNavigation = LocalDesktopSectionNavigation.current
+    val isDesktopHomeActive = isDesktop && desktopNavigation?.active == null
+    val youtubeContinueWatchingEnabled by HomeYouTubeContinueWatchingSource.enabled.collectAsStateWithLifecycle()
+    val youtubeContinueWatchingItems by HomeYouTubeContinueWatchingSource.items.collectAsStateWithLifecycle()
+    val liveTvFavoriteChannels by HomeLiveTvFavoritesSource.items.collectAsStateWithLifecycle()
     val trackingSettingsUiState by remember {
         TrackingSettingsRepository.ensureLoaded()
         TrackingSettingsRepository.uiState
     }.collectAsStateWithLifecycle()
     val navBarScrollState = LocalNuvioNavBarScrollState.current
     var observedOfflineState by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isDesktopHomeActive, youtubeContinueWatchingEnabled) {
+        if (!isDesktopHomeActive) return@LaunchedEffect
+        HomeLiveTvFavoritesSource.refresh()
+        if (youtubeContinueWatchingEnabled) HomeYouTubeContinueWatchingSource.refresh()
+    }
 
     ScreenActivityEffect(scrollToTopRequests) { active ->
         if (!active) return@ScreenActivityEffect
@@ -1036,6 +1066,77 @@ fun HomeScreen(
                             )
                         }
                     }
+                }
+            }
+
+            if (isDesktopHomeActive && liveTvFavoriteChannels.isNotEmpty()) {
+                item(key = "home_live_tv_favorites", contentType = "live_tv_favorites") {
+                    HomeLiveTvFavoritesSection(
+                        channels = liveTvFavoriteChannels,
+                        sectionPadding = homeSectionPadding,
+                        onChannelClick = { key -> desktopNavigation?.playLiveTvFavorite?.invoke(key) },
+                        modifier = Modifier.padding(bottom = 14.dp),
+                    )
+                }
+            }
+
+            if (isDesktopHomeActive && youtubeContinueWatchingEnabled && youtubeContinueWatchingItems.isNotEmpty()) {
+                item(key = "home_youtube_continue_watching", contentType = "continue_watching") {
+                    HomeContinueWatchingSection(
+                        items = youtubeContinueWatchingItems.map { video ->
+                            ContinueWatchingItem(
+                                parentMetaId = "youtube:${video.videoId}",
+                                parentMetaType = OneTubeParentMetaType,
+                                videoId = video.videoId,
+                                title = video.title,
+                                subtitle = video.author.orEmpty(),
+                                imageUrl = video.thumbnailUrl,
+                                resumePositionMs = video.positionMs,
+                                durationMs = video.durationMs,
+                                progressFraction = video.progressFraction,
+                            )
+                        },
+                        dataSourceKey = effectiveWatchProgressSource,
+                        style = continueWatchingPreferences.style,
+                        useEpisodeThumbnails = false,
+                        blurNextUp = false,
+                        modifier = Modifier.padding(bottom = 14.dp),
+                        title = "Continue Watching - OneTube",
+                        sectionPadding = homeSectionPadding,
+                        layout = continueWatchingLayout,
+                        onItemClick = { item ->
+                            if (item.parentMetaType == OneTubeParentMetaType) {
+                                desktopNavigation?.openYouTubeVideo?.invoke(
+                                    HomeYouTubeContinueWatchingItem(
+                                        videoId = item.videoId,
+                                        title = item.title,
+                                        author = item.subtitle,
+                                        thumbnailUrl = item.imageUrl,
+                                        positionMs = item.resumePositionMs,
+                                        durationMs = item.durationMs,
+                                        progressFraction = item.progressFraction,
+                                    ),
+                                )
+                            }
+                        },
+                        // Holding a card opens the same action sheet the other rows use; removing
+                        // it there takes it off this row only.
+                        onItemLongPress = { item ->
+                            onContinueWatchingLongPress?.invoke(
+                                ContinueWatchingItem(
+                                    parentMetaId = item.parentMetaId,
+                                    parentMetaType = item.parentMetaType,
+                                    videoId = item.videoId,
+                                    title = item.title,
+                                    subtitle = item.subtitle,
+                                    imageUrl = item.imageUrl,
+                                    resumePositionMs = item.resumePositionMs,
+                                    durationMs = item.durationMs,
+                                    progressFraction = item.progressFraction,
+                                ),
+                            )
+                        },
+                    )
                 }
             }
 

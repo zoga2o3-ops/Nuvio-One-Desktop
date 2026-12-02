@@ -10,10 +10,7 @@ import com.nuvio.app.features.iptv.IptvSettings
 import com.nuvio.app.features.iptv.IptvSettingsStore
 import com.nuvio.app.features.iptv.IptvSource
 import com.nuvio.app.features.iptv.IptvSourceStore
-import com.nuvio.app.features.iptv.cleanXtreamServer
-import com.nuvio.app.features.iptv.normalizePlaylistUrl
 import com.nuvio.app.features.iptv.sync.LiveTvMerge.str
-import com.nuvio.app.features.iptv.xtreamCredentialsFromLink
 import java.nio.file.Files
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -107,21 +104,22 @@ internal object LiveTvSyncLocal {
         // then playlists switched off on a TV (the desktop doesn't load those, but keeps them).
         val shadowPlaylists = LiveTvMerge.readSources((shadow?.get(KEY_PLAYLISTS) as? JsonObject)?.str("v"))
         val playlists = ArrayList<JsonElement>()
-        sources.forEach { s -> playlists += playlistEntry(s, shadowPlaylists[s.id]) }
+        sources.filter { !isLocalOnly(it.url) }.forEach { s -> playlists += playlistEntry(s, shadowPlaylists[s.id]) }
         val desktopIds = sources.mapTo(HashSet()) { it.id }
         shadowPlaylists.forEach { (id, o) ->
             if (id !in desktopIds && id !in removed && !loadableHere(o)) playlists += o
         }
         out[KEY_PLAYLISTS] = keepIfSame(shadow, KEY_PLAYLISTS, strEntry(JsonArray(playlists).toString()))
 
-        // Guides: each playlist's own guide, then the desktop's guide list.
+        // Guides: each playlist's own guide, then the desktop's guide list. A guide read from a
+        // file stays here for the same reason a local playlist does.
         val shadowGuides = LiveTvMerge.readSources((shadow?.get(KEY_EPGS) as? JsonObject)?.str("v"))
         val epgs = ArrayList<JsonElement>()
-        sources.filter { it.epgUrl.isNotBlank() }.forEach { s ->
+        sources.filter { it.epgUrl.isNotBlank() && !isLocalOnly(it.epgUrl) }.forEach { s ->
             val id = sourceGuideId(s.id)
             epgs += guideEntry(id, "${s.name} guide", s.epgUrl, true, shadowGuides[id])
         }
-        guides.forEach { g -> epgs += guideEntry(g.id, g.name, g.url, g.enabled, shadowGuides[g.id]) }
+        guides.filter { !isLocalOnly(it.url) }.forEach { g -> epgs += guideEntry(g.id, g.name, g.url, g.enabled, shadowGuides[g.id]) }
         out[KEY_EPGS] = keepIfSame(shadow, KEY_EPGS, strEntry(JsonArray(epgs).toString()))
 
         // Settings both apps have, under the TV's names.
@@ -144,6 +142,16 @@ internal object LiveTvSyncLocal {
             )
         } else {
             shadow?.get(KEY_GROUP_ORDER)?.let { out[KEY_GROUP_ORDER] = it }
+        }
+        // Renamed groups in the TVs' form: group id -> the name you gave it. Empty here keeps the TVs' names.
+        if (settings.groupNames.isNotEmpty()) {
+            val names = LinkedHashMap<String, JsonElement>()
+            settings.groupNames.forEach { (title, name) ->
+                tvGroupIds(listOf(title), null, sources).forEach { names[it] = JsonPrimitive(name) }
+            }
+            out[KEY_GROUP_NAMES] = keepIfSame(shadow, KEY_GROUP_NAMES, strEntry(JsonObject(names).toString()))
+        } else {
+            shadow?.get(KEY_GROUP_NAMES)?.let { out[KEY_GROUP_NAMES] = it }
         }
 
         // Favourites in the TVs' form (the first profile's list). An empty list here passes the
@@ -189,37 +197,23 @@ internal object LiveTvSyncLocal {
             val current = IptvSourceStore.load().associateBy { it.id }
             val sources = playlists.values.filter(::loadableHere).mapNotNull { o ->
                 val id = o.str("id") ?: return@mapNotNull null
-                val rawXtream = o.str("xtreamServer").orEmpty()
-                val xtream = cleanXtreamServer(rawXtream)
-                val xtreamCredentials = xtreamCredentialsFromLink(rawXtream)
-                val stalkerPortal = o.str("stalkerPortal").orEmpty()
-                val stalkerMac = o.str("stalkerMac").orEmpty()
+                val xtream = o.str("xtreamServer").orEmpty()
                 val guide = epgs[sourceGuideId(id)]?.takeIf { it.bool("enabled", true) }?.str("url").orEmpty()
+                val addonCatalog = o.str("addonCatalogId").orEmpty()
                 IptvSource(
                     id = id,
                     name = o.str("name").orEmpty().ifBlank { current[id]?.name ?: "Playlist" },
-                    url = when {
-                        xtream.isNotBlank() -> xtream
-                        stalkerPortal.isNotBlank() -> stalkerPortal
-                        else -> normalizePlaylistUrl(o.str("url").orEmpty())
-                    },
-                    epgUrl = if (stalkerPortal.isNotBlank()) "" else guide,
+                    url = if (xtream.isNotBlank()) xtream else o.str("url").orEmpty(),
+                    epgUrl = guide,
                     kind = when {
+                        addonCatalog.isNotBlank() -> "addon"
                         xtream.isNotBlank() -> "xtream"
-                        stalkerPortal.isNotBlank() -> "stalker"
                         else -> "m3u"
                     },
-                    username = when {
-                        xtream.isNotBlank() -> o.str("xtreamUsername").orEmpty()
-                            .ifBlank { xtreamCredentials?.first.orEmpty() }
-                        stalkerPortal.isNotBlank() -> stalkerMac
-                        else -> ""
-                    },
-                    password = if (xtream.isNotBlank()) {
-                        o.str("xtreamPassword").orEmpty().ifBlank { xtreamCredentials?.second.orEmpty() }
-                    } else {
-                        ""
-                    },
+                    username = if (xtream.isNotBlank()) o.str("xtreamUsername").orEmpty() else "",
+                    password = if (xtream.isNotBlank()) o.str("xtreamPassword").orEmpty() else "",
+                    catalogId = addonCatalog,
+                    catalogType = if (addonCatalog.isNotBlank()) o.str("addonCatalogType").orEmpty() else "",
                 )
             }.filter { it.url.isNotBlank() }
             if (sources != IptvSourceStore.load()) {
@@ -228,11 +222,15 @@ internal object LiveTvSyncLocal {
             }
 
             // Guides that aren't a playlist's own.
-            val guides = epgs.values.filter { !(it.str("id").orEmpty().startsWith(SOURCE_GUIDE_PREFIX)) }.mapNotNull { o ->
-                val id = o.str("id") ?: return@mapNotNull null
-                val url = o.str("url").orEmpty().ifBlank { return@mapNotNull null }
-                IptvGuideSource(id, o.str("name").orEmpty().ifBlank { "Guide" }, url, o.bool("enabled", true))
-            }
+            val guides = epgs.values
+                .filter { !it.str("id").orEmpty().startsWith(SOURCE_GUIDE_PREFIX) }
+                .mapNotNull { o ->
+                    val id = o.str("id") ?: return@mapNotNull null
+                    val url = o.str("url").orEmpty().ifBlank { return@mapNotNull null }
+                    // A guide read from a file only exists on the device that added it.
+                    if (isLocalOnly(url)) return@mapNotNull null
+                    IptvGuideSource(id, o.str("name").orEmpty().ifBlank { "Guide" }, url, o.bool("enabled", true))
+                }
             if (guides != IptvGuideSourceStore.load()) {
                 IptvGuideSourceStore.save(guides)
                 changed = true
@@ -257,6 +255,17 @@ internal object LiveTvSyncLocal {
                 runCatching { json.parseToJsonElement(raw) }.getOrNull()
                     ?.let { groupTitles(stringsOf(it)) }?.takeIf { it.isNotEmpty() }
                     ?.let { settings = settings.copy(customGroupOrder = it) }
+            }
+            (data[KEY_GROUP_NAMES] as? JsonObject)?.str("v")?.let { raw ->
+                runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()?.let { names ->
+                    val byTitle = LinkedHashMap<String, String>()
+                    names.forEach { (id, v) ->
+                        val name = (v as? JsonPrimitive)?.contentOrNull
+                        val title = titleOf(id)
+                        if (!name.isNullOrBlank() && title.isNotBlank()) byTitle[title] = name
+                    }
+                    if (byTitle != settings.groupNames) settings = settings.copy(groupNames = byTitle)
+                }
             }
             if (settings != local) {
                 IptvSettingsStore.save(settings)
@@ -358,38 +367,26 @@ internal object LiveTvSyncLocal {
     private fun playlistEntry(s: IptvSource, shared: JsonObject?): JsonObject {
         val out = LinkedHashMap<String, JsonElement>(shared ?: DEFAULT_PLAYLIST)
         val xtream = s.kind.equals("xtream", true)
-        val stalker = s.kind.equals("stalker", true)
-        // The extra desktop keys are only added when the shared entry already has them (or the
-        // source is new): a TV's own copy must otherwise come back byte-for-byte unchanged.
-        fun putDesktop(key: String, value: JsonElement) {
-            if (shared == null || shared.containsKey(key)) out[key] = value
-        }
         out["id"] = JsonPrimitive(s.id)
         out["name"] = JsonPrimitive(s.name)
         if (xtream) {
-            putDesktop("sourceType", JsonPrimitive("xtream"))
             out["xtreamServer"] = JsonPrimitive(s.url)
             out["xtreamUsername"] = JsonPrimitive(s.username)
             out["xtreamPassword"] = JsonPrimitive(s.password)
-            putDesktop("stalkerPortal", JsonPrimitive(""))
-            putDesktop("stalkerMac", JsonPrimitive(""))
             if (shared == null) out["url"] = JsonPrimitive("")
-        } else if (stalker) {
-            putDesktop("sourceType", JsonPrimitive("stalker"))
-            out["stalkerPortal"] = JsonPrimitive(s.url)
-            out["stalkerMac"] = JsonPrimitive(s.username)
-            out["url"] = JsonPrimitive(s.url)
-            out["xtreamServer"] = JsonPrimitive("")
-            out["xtreamUsername"] = JsonPrimitive("")
-            out["xtreamPassword"] = JsonPrimitive("")
         } else {
-            putDesktop("sourceType", JsonPrimitive("m3u"))
             out["url"] = JsonPrimitive(s.url)
             out["xtreamServer"] = JsonPrimitive("")
             out["xtreamUsername"] = JsonPrimitive("")
             out["xtreamPassword"] = JsonPrimitive("")
-            putDesktop("stalkerPortal", JsonPrimitive(""))
-            putDesktop("stalkerMac", JsonPrimitive(""))
+        }
+        // An addon catalog keeps its kind, so it comes back as an addon catalog, not a playlist.
+        if (s.kind == "addon") {
+            out["addonCatalogId"] = JsonPrimitive(s.catalogId)
+            out["addonCatalogType"] = JsonPrimitive(s.catalogType)
+        } else {
+            out.remove("addonCatalogId")
+            out.remove("addonCatalogType")
         }
         out["enabled"] = JsonPrimitive(true)
         return JsonObject(out)
@@ -452,19 +449,24 @@ internal object LiveTvSyncLocal {
         return if (same) old else fresh
     }
 
-    /** A TV playlist this computer can load: switched on, an M3U address, an Xtream login or a Stalker portal. */
+    /** A TV playlist this computer can load: switched on, and an M3U address or an Xtream login. */
     private fun loadableHere(o: JsonObject): Boolean {
         if (!o.bool("enabled", true)) return false
         val type = o.str("sourceType").orEmpty()
-        if (type.isNotBlank() && !type.equals("m3u", true) && !type.equals("xtream", true) &&
-            !type.equals("stalker", true)
-        ) {
-            return false
-        }
-        return o.str("url").orEmpty().isNotBlank() ||
-            o.str("xtreamServer").orEmpty().isNotBlank() ||
-            o.str("stalkerPortal").orEmpty().isNotBlank()
+        if (type.isNotBlank() && !type.equals("m3u", true) && !type.equals("xtream", true)) return false
+        if (isLocalOnly(o.str("url").orEmpty())) return false
+        return o.str("url").orEmpty().isNotBlank() || o.str("xtreamServer").orEmpty().isNotBlank()
     }
+
+    /**
+     * A playlist read from a file on one computer.
+     *
+     * Its path only exists there, so sending it would put an entry on every other device that can
+     * never load. These stay on the device that added them; the file's contents are not uploaded
+     * either, because a single M3U easily exceeds the 1 MB sync budget on its own.
+     */
+    internal fun isLocalOnly(url: String): Boolean =
+        url.trim().startsWith("file:", ignoreCase = true)
 
     private fun JsonObject.bool(key: String, default: Boolean): Boolean =
         (this[key] as? JsonPrimitive)?.booleanOrNull ?: default
@@ -549,15 +551,16 @@ internal object LiveTvSyncLocal {
     private const val KEY_EPGS = "epg_sources"
     private const val KEY_HIDDEN_GROUPS = "hidden_groups"
     private const val KEY_GROUP_ORDER = "group_order"
+    private const val KEY_GROUP_NAMES = "group_names"
     private const val KEY_FAVORITES = "favorites"
     private const val DESKTOP_PREFIX = "desktop_"
     private const val KEY_DESKTOP_SETTINGS = "desktop_settings"
     private const val KEY_DESKTOP_FAVORITES = "desktop_favorites"
     private const val SOURCE_GUIDE_PREFIX = "src-epg:"
-    private val PER_DEVICE_SETTINGS = setOf("last_channel", "recent_channels")
+    private val PER_DEVICE_SETTINGS = setOf("last_channel", "recent_channels", "country_guides")
 
     private val MAPPED_KEYS: Set<String> =
-        setOf(KEY_PLAYLISTS, KEY_EPGS, KEY_HIDDEN_GROUPS, KEY_GROUP_ORDER, KEY_FAVORITES) + BOOL_KEYS.map { it.first } + INT_KEYS.map { it.first } +
+        setOf(KEY_PLAYLISTS, KEY_EPGS, KEY_HIDDEN_GROUPS, KEY_GROUP_ORDER, KEY_GROUP_NAMES, KEY_FAVORITES) + BOOL_KEYS.map { it.first } + INT_KEYS.map { it.first } +
             LiveTvMusicSync.KEYS
 
     private val DEFAULT_PLAYLIST: Map<String, JsonElement> = linkedMapOf(
