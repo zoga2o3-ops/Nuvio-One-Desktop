@@ -82,10 +82,9 @@
     <?endif?>
 
     <!--
-      jpackage's InstallDirNotEmptyDlg references Binary:JpCaDll, so this copy of main.wxs must
-      declare it. Replacing main.wxs bypasses the default template, which is where it normally lives.
+      Binary:JpCaDll is declared by jpackage's own InstallDirNotEmptyDlg.wxs (JDK 17, which CI uses).
+      Declaring it here too fails light.exe with LGHT0091 (duplicate symbol), so it is not repeated.
     -->
-    <Binary Id="JpCaDll" SourceFile="wixhelper.dll"/>
 
     <!--
       Declared but never scheduled, on purpose. Windows' own FindRelatedProducts sets
