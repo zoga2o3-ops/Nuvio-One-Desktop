@@ -77,8 +77,8 @@ jobs:
             exit 1
           fi
 
-          if [[ "${RELEASE_MODE}" != "build-only" && "${RELEASE_TARGET}" != "all" ]]; then
-            echo "Release validation, draft, and publish modes require target=all." >&2
+          if [[ "${RELEASE_MODE}" != "build-only" && "${RELEASE_TARGET}" != "all" && "${RELEASE_TARGET}" != "windows" ]]; then
+            echo "Release validation, draft, and publish modes require target=all or target=windows." >&2
             exit 1
           fi
 
@@ -94,7 +94,7 @@ jobs:
 
             unexpected_changes="$(
               git diff --name-only "${CURRENT_BUMP}..${RELEASE_COMMIT}" \
-                | grep -Ev '^(\.github/workflows/desktop-release\.yml|scripts/(generate-release-notes|release-metadata)\.sh)$' \
+                | grep -Ev '^(\.github/workflows/desktop-release\.yml|scripts/(generate-release-notes|release-metadata)\.sh|composeApp/packaging/windows/main\.wxs)$' \
                 || true
             )"
             if [[ -n "${unexpected_changes}" ]]; then
@@ -1049,7 +1049,7 @@ jobs:
 
   release:
     name: Create ${{ inputs.mode }} release
-    if: inputs.mode != 'build-only' && inputs.mode != 'dry-run' && inputs.target == 'all'
+    if: ${{ always() && inputs.mode != 'build-only' && inputs.mode != 'dry-run' && needs.metadata.result == 'success' && needs.windows.result == 'success' && (inputs.target == 'windows' || (inputs.target == 'all' && needs.macos.result == 'success' && needs.linux_flatpak.result == 'success' && needs.linux_deb.result == 'success' && needs.linux_rpm.result == 'success' && needs.linux_appimage.result == 'success')) }}
     needs:
       - metadata
       - macos
@@ -1065,6 +1065,7 @@ jobs:
       RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
       RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
       RELEASE_COMMIT: ${{ needs.metadata.outputs.release_commit }}
+      RELEASE_TARGET: ${{ inputs.target }}
 
     steps:
       - name: Download release artifacts
@@ -1087,6 +1088,16 @@ jobs:
             "release/Nuvio-Linux-x86_64-${RELEASE_VERSION}.AppImage"
             "release/Nuvio-Linux-x86_64-${RELEASE_VERSION}.AppImage.zsync"
           )
+          if [[ "${RELEASE_TARGET}" == "windows" ]]; then
+            windows_assets=()
+            for asset in "${release_assets[@]}"; do
+              case "${asset}" in
+                *macOS*|*Linux*) ;;
+                *) windows_assets+=("${asset}") ;;
+              esac
+            done
+            release_assets=("${windows_assets[@]}")
+          fi
           if [[ ! -s release/release-notes.md ]]; then
             echo "Release notes are missing." >&2
             exit 1
@@ -1118,6 +1129,16 @@ jobs:
             "release/Nuvio-Linux-x86_64-${RELEASE_VERSION}.AppImage.zsync"
             "release/SHA256SUMS.txt"
           )
+          if [[ "${RELEASE_TARGET}" == "windows" ]]; then
+            windows_assets=()
+            for asset in "${release_assets[@]}"; do
+              case "${asset}" in
+                *macOS*|*Linux*) ;;
+                *) windows_assets+=("${asset}") ;;
+              esac
+            done
+            release_assets=("${windows_assets[@]}")
+          fi
           release_args=(
             "${RELEASE_TAG}"
             --target "${RELEASE_COMMIT}"
