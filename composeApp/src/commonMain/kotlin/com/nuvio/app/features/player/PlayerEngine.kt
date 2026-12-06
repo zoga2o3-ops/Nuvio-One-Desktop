@@ -17,6 +17,10 @@ interface PlayerEngineController {
     fun retry()
     fun setPlaybackSpeed(speed: Float)
     fun setMuted(muted: Boolean) {}
+    /** Whether [setVolume] changes the player volume; the UI shows a volume slider otherwise. */
+    val supportsVolumeControl: Boolean get() = false
+    /** Sets the player volume as a 0..1 fraction of full volume. */
+    fun setVolume(level: Float) {}
     fun getAudioTracks(): List<AudioTrack>
     fun getSubtitleTracks(): List<SubtitleTrack>
     fun applyAudioLanguagePreferences(languages: List<String>)
@@ -44,6 +48,10 @@ interface PlayerEngineController {
     val supportsAudioAmplification: Boolean get() = false
     /** Boosts the audio by [db] decibels, from 0 (off) to [AUDIO_AMPLIFICATION_MAX_DB]. */
     fun setAudioAmplificationDb(db: Int) {}
+    /** Whether [setAudioFilters] has an effect; the Music sound settings are hidden otherwise. */
+    val supportsAudioFilters: Boolean get() = false
+    /** Applies an audio filter chain (FFmpeg filter names); an empty list turns effects off. */
+    fun setAudioFilters(filters: List<String>) {}
     /** Whether the audio playing now goes through a downmix whose center level [setCenterMixLevelDb] changes. */
     fun isCenterMixActive(): Boolean = false
     /** Center channel level in the downmix, from [CENTER_MIX_LEVEL_MIN_DB] to [CENTER_MIX_LEVEL_MAX_DB]. */
@@ -90,6 +98,12 @@ enum class PlayerControlsAction {
     VideoSettings,
     DoubleTapSeekBack,
     DoubleTapSeekForward,
+    // Music video, from the native control bar.
+    MusicShuffle,
+    MusicRepeat,
+    MusicQueue,
+    MusicPlaylist,
+    MusicArtist,
 }
 
 data class PlayerControlSubtitleFont(
@@ -117,6 +131,13 @@ data class PlayerControlInfoSection(
 )
 
 data class PlayerControlsState(
+    val hideControls: Boolean = false,
+    /** Hides the top-right "close player" X (used where that X has nothing to close, such as music video). */
+    val hideBackButton: Boolean = false,
+    /** A live TV channel: it has no title, so subtitle add-ons have nothing to fetch for it. */
+    val isLiveStream: Boolean = false,
+    /** The title is anime; the desktop anime upscaler's "Anime only" setting uses it. */
+    val isAnimeContent: Boolean = false,
     val title: String = "",
     val episodeText: String = "",
     val streamTitle: String = "",
@@ -131,6 +152,7 @@ data class PlayerControlsState(
     val playbackSpeedLabel: String = "1x",
     val holdToSpeedEnabled: Boolean = true,
     val holdToSpeedValue: Float? = 2f,
+    val osdClockEnabled: Boolean = false,
     val volumeLevel: Float? = null,
     val subtitlesLabel: String = "Subs",
     val audioLabel: String = "Audio",
@@ -323,6 +345,15 @@ data class PlayerControlsState(
     val autoSyncedLabel: String = "Auto synced",
     val streamInfoLabel: String = "Stream info",
     val streamInfoSections: List<PlayerControlInfoSection> = emptyList(),
+    /** Choices for the Quality button ("Auto", "1080p", ...); the button is hidden when empty. */
+    val qualityOptions: List<String> = emptyList(),
+    /** The selected entry of [qualityOptions], also the button's label. */
+    val qualityLabel: String = "",
+    val qualityPanelTitle: String = "Quality",
+    /** Previous / Next / Shuffle / Repeat for the Music queue; hidden for other players. */
+    val showMusicControls: Boolean = false,
+    /** Label of the Cast button (Chromecast / smart TV); empty hides it. */
+    val castLabel: String = "",
 )
 
 data class PlayerControlFilterItem(

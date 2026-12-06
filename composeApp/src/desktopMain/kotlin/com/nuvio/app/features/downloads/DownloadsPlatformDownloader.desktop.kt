@@ -15,6 +15,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.URI
+import javax.swing.JFileChooser
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
@@ -27,8 +28,17 @@ private val desktopDownloadHttpClient: HttpClient = HttpClient.newBuilder()
     .build()
 
 internal actual object DownloadsPlatformDownloader {
+    private val locationStore = DesktopStorage.store("nuvio_downloads_location")
+
+    /** The folder new downloads go to: the user's chosen folder, or the app's default downloads folder. */
     private val downloadsDir: File
-        get() = File(DesktopStorage.rootDir.resolve("downloads").also { it.createDirectories() }.toUri())
+        get() {
+            val chosen = runCatching { locationStore.getString(LocationKey) }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { File(it) }
+                ?.takeIf { it.isDirectory }
+            return chosen ?: File(DesktopStorage.rootDir.resolve("downloads").also { it.createDirectories() }.toUri())
+        }
 
     actual fun restoreItem(item: DownloadItem): DownloadItem =
         if (item.status == DownloadStatus.Downloading) {
@@ -116,6 +126,20 @@ internal actual object DownloadsPlatformDownloader {
             ?: localFileUri?.toLocalFileOrNull()?.name?.takeIf { it.isNotBlank() }
             ?: return null
         return File(downloadsDir, fileName).takeIf { it.exists() }?.toURI()?.toString()
+    }
+
+    actual fun supportsChoosingDownloadsDirectory(): Boolean = true
+
+    actual fun chooseDownloadsDirectory(): Boolean {
+        val chooser = JFileChooser(downloadsDir).apply {
+            dialogTitle = "Choose downloads folder"
+            fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
+            isAcceptAllFileFilterUsed = false
+        }
+        if (chooser.showOpenDialog(null) != JFileChooser.APPROVE_OPTION) return false
+        val selected = chooser.selectedFile ?: return false
+        if (!selected.isDirectory && !selected.mkdirs()) return false
+        return runCatching { locationStore.putString(LocationKey, selected.absolutePath) }.isSuccess
     }
 
     actual fun openDownloadsDirectory(): Boolean {
@@ -233,6 +257,7 @@ private class DesktopDownloadsTaskHandle(
     }
 }
 
+private const val LocationKey = "path"
 private const val MaxTransientRetries = 10
 private const val MaxRetryDelayMs = 30_000L
 

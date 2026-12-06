@@ -19,6 +19,7 @@ actual object ThemeSettingsStorage {
     private const val selectedAppLanguageKey = "selected_app_language"
     private const val navBarStyleKey = "nav_bar_style"
     private const val navBarGlowEnabledKey = "nav_bar_glow_enabled"
+    private const val desktopTextSizeKey = "desktop_text_size"
     private val profileScopedSyncKeys = listOf(
         selectedThemeKey,
         customThemeColorsKey,
@@ -69,6 +70,13 @@ actual object ThemeSettingsStorage {
 
     actual fun saveNavBarGlowEnabled(enabled: Boolean) {
         NSUserDefaults.standardUserDefaults.setBool(enabled, forKey = ProfileScopedKey.of(navBarGlowEnabledKey))
+    }
+
+    actual fun loadDesktopTextSize(): String? =
+        NSUserDefaults.standardUserDefaults.stringForKey(desktopTextSizeKey)
+
+    actual fun saveDesktopTextSize(sizeKey: String) {
+        NSUserDefaults.standardUserDefaults.setObject(sizeKey, forKey = desktopTextSizeKey)
     }
 
     actual fun loadLiquidGlassNativeTabBarEnabled(): Boolean? {

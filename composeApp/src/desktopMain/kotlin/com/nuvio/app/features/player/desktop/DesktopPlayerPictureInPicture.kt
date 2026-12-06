@@ -31,8 +31,27 @@ internal object DesktopPlayerPictureInPicture {
     private var transition = false
     private var lastToggleAtMs = 0L
 
+    // True while the floating window keeps playing after the player page was left. The page's host is gone then,
+    // so the video can't go back into the page; closing the floating window ends playback.
+    private var outlivesPage = false
+
     fun setHost(value: NativePlayerHost) = onEdt {
+        // A new player page replaces the floating window that was still playing.
+        if (outlivesPage) restoreOnEdt()
         host = value
+    }
+
+    /** Whether the floating window holds the controller, so the page must not dispose it. */
+    fun keepsController(): Boolean = isEnabled
+
+    /** Called when the player page leaves. A floating window keeps playing; otherwise everything is released. */
+    fun pageLeft() = onEdt {
+        if (isEnabled) {
+            outlivesPage = true
+            host = null
+        } else {
+            releaseOnEdt()
+        }
     }
 
     fun setController(value: NativePlayerController) = onEdt {
@@ -77,6 +96,10 @@ internal object DesktopPlayerPictureInPicture {
     }
 
     fun release() = onEdt {
+        releaseOnEdt()
+    }
+
+    private fun releaseOnEdt() {
         transition = true
         val window = pipWindow
         pipWindow = null
@@ -169,6 +192,13 @@ internal object DesktopPlayerPictureInPicture {
         window.dispose()
         pipWindow = null
         isEnabled = false
+        if (outlivesPage) {
+            // The page that owned this player is gone, so nothing else will dispose it.
+            outlivesPage = false
+            player?.dispose()
+            controller = null
+            host = null
+        }
         transition = false
         notifyChanged()
     }

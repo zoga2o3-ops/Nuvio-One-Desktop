@@ -169,7 +169,38 @@ internal fun LazyListScope.metaScreenSettingsContent(
                         isTablet = isTablet,
                         onCheckedChange = { MetaScreenSettingsRepository.setHeroTrailerPlayback(it) },
                     )
+                    if (uiState.heroTrailerPlayback) {
+                        SettingsGroupDivider(isTablet = isTablet)
+                        SettingsSwitchRow(
+                            title = "Wait before playing the trailer",
+                            description = if (uiState.heroTrailerDelaySeconds > 0) {
+                                "Starts after ${uiState.heroTrailerDelaySeconds} seconds on the page. Click to change."
+                            } else {
+                                "Off: the trailer starts as soon as it's ready"
+                            },
+                            checked = uiState.heroTrailerDelaySeconds > 0,
+                            isTablet = isTablet,
+                            onCheckedChange = {
+                                // Cycle Off → 3 → 5 → 10 → Off.
+                                val next = when (uiState.heroTrailerDelaySeconds) {
+                                    0 -> 3
+                                    3 -> 5
+                                    5 -> 10
+                                    else -> 0
+                                }
+                                MetaScreenSettingsRepository.setHeroTrailerDelaySeconds(next)
+                            },
+                        )
+                    }
                 }
+                SettingsGroupDivider(isTablet = isTablet)
+                SettingsSwitchRow(
+                    title = "Full release date",
+                    description = "Show the day a title came out (March 3, 2026), not just the year",
+                    checked = uiState.showFullReleaseDate,
+                    isTablet = isTablet,
+                    onCheckedChange = { MetaScreenSettingsRepository.setShowFullReleaseDate(it) },
+                )
                 SettingsGroupDivider(isTablet = isTablet)
                 SettingsSwitchRow(
                     title = stringResource(Res.string.settings_meta_tab_layout),

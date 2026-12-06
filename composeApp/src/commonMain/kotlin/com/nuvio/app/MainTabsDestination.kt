@@ -1,5 +1,6 @@
 package com.nuvio.app
 
+import nuvio.composeapp.generated.resources.nuvio_one_logo_red
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -16,6 +17,11 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.SportsSoccer
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -44,6 +50,7 @@ import com.nuvio.app.core.ui.DesktopNavigationBar
 import com.nuvio.app.core.ui.FloatingNavigationBar
 import com.nuvio.app.core.ui.FloatingNavigationItem
 import com.nuvio.app.core.ui.PlatformBackHandler
+import com.nuvio.app.core.ui.isFullscreenActionActive
 import com.nuvio.app.core.ui.rememberNuvioNavBarScrollState
 import com.nuvio.app.features.home.HomeCatalogSettingsRepository
 import com.nuvio.app.features.profiles.NuvioProfile
@@ -82,6 +89,14 @@ internal fun MainTabsDestination(
     onAddProfileRequested: () -> Unit,
 ) {
     PlatformBackHandler(enabled = rootRouteActive && !isDesktop, onBack = onBack)
+    val sectionNavigation = LocalDesktopSectionNavigation.current
+    val activeSection = sectionNavigation?.active
+    val sectionOpen = isDesktop && activeSection != null
+    val appFullscreen = isDesktop && isFullscreenActionActive()
+    val selectMainTab: (AppScreenTab) -> Unit = { tab ->
+        sectionNavigation?.close?.invoke()
+        onTabSelected(tab)
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val screenWidth = maxWidth
@@ -95,8 +110,13 @@ internal fun MainTabsDestination(
         val useDesktopSidebar = isDesktop &&
             isTabletLayout &&
             !useNativeBottomTabs &&
+            !appFullscreen &&
             desktopNavigationLayout == DesktopNavigationLayout.Sidebar
-        val useDesktopTopBar = isDesktop && !useNativeBottomTabs && !useDesktopSidebar
+        val useDesktopTopBar = isDesktop &&
+            !appFullscreen &&
+            !useNativeBottomTabs &&
+            !useDesktopSidebar &&
+            activeSection != DesktopSection.MUSIC
         val useFloatingTopBar = !isDesktop && isTabletLayout && !useNativeBottomTabs
         val topChromePadding = if (useFloatingTopBar || useDesktopTopBar) {
             val statusBarPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -134,50 +154,109 @@ internal fun MainTabsDestination(
         )
 
         val isSidebarAlwaysExpanded = useDesktopSidebar && navBarStyleSetting == NavBarStyle.EXPANDED
-        val contentStartPadding = if (useDesktopSidebar) {
-            if (isSidebarAlwaysExpanded) DesktopSidebarExpandedWidth else DesktopSidebarCollapsedWidth
-        } else {
-            0.dp
-        }
+        // The menu sits beside the page rather than over it: the page's left margin follows the menu's width,
+        // so an embedded video is never covered (and never shrunk to a pixel) while the menu is open.
+        val contentStartPadding = if (useDesktopSidebar) animatedSidebarWidth else 0.dp
         val navBarGlowEnabled by ThemeSettingsRepository.navBarGlowEnabled.collectAsStateWithLifecycle()
         var isTopProfileSwitcherOpen by remember { mutableStateOf(false) }
-        val floatingNavigationItems = listOf(
-            FloatingNavigationItem(
-                selected = selectedTab == AppScreenTab.Home,
-                onClick = { onTabSelected(AppScreenTab.Home) },
-                icon = Icons.Filled.Home,
-                label = stringResource(Res.string.compose_nav_home),
-            ),
-            FloatingNavigationItem(
-                selected = selectedTab == AppScreenTab.Search,
-                onClick = { onTabSelected(AppScreenTab.Search) },
-                drawable = Res.drawable.sidebar_search,
-                label = stringResource(Res.string.compose_nav_search),
-            ),
-            FloatingNavigationItem(
-                selected = selectedTab == AppScreenTab.Library,
-                onClick = { onTabSelected(AppScreenTab.Library) },
-                drawable = Res.drawable.sidebar_library,
-                label = stringResource(Res.string.compose_nav_library),
-            ),
-            FloatingNavigationItem(
-                selected = selectedTab == AppScreenTab.Settings,
-                onClick = { onTabSelected(AppScreenTab.Settings) },
-                label = stringResource(if (isDesktop) Res.string.compose_nav_settings else Res.string.compose_nav_profile),
-                content = { onClick ->
-                    ProfileSwitcherTab(
-                        selected = selectedTab == AppScreenTab.Settings,
-                        onClick = onClick,
-                        onProfileSelected = onProfileSelected,
-                        onAddProfileRequested = onAddProfileRequested,
-                        hazeState = navBarHazeState,
-                        onPopupStateChanged = { isTopProfileSwitcherOpen = it },
-                        avatarSize = if (isDesktop && screenWidth < 800.dp) 26 else if (isDesktop && screenWidth > 1600.dp) 30 else 28,
-                        popupBelowAnchor = isDesktop || isTabletLayout,
+        val extraItems = if (!isDesktop || sectionNavigation == null) {
+            emptyList()
+        } else {
+            listOf(
+                DesktopSidebarExtraItem(
+                    label = "Live TV",
+                    icon = Icons.Filled.Tv,
+                    selected = activeSection == DesktopSection.LIVE_TV,
+                    onClick = { sectionNavigation.open(DesktopSection.LIVE_TV) },
+                ),
+                DesktopSidebarExtraItem(
+                    label = "Sports",
+                    icon = Icons.Filled.SportsSoccer,
+                    selected = activeSection == DesktopSection.SPORTS,
+                    onClick = { sectionNavigation.open(DesktopSection.SPORTS) },
+                ),
+                DesktopSidebarExtraItem(
+                    label = "OneTube",
+                    icon = Icons.Filled.PlayCircle,
+                    selected = activeSection == DesktopSection.YOUTUBE,
+                    onClick = { sectionNavigation.open(DesktopSection.YOUTUBE) },
+                    logo = Res.drawable.nuvio_one_logo_red,
+                ),
+                DesktopSidebarExtraItem(
+                    label = "Music",
+                    icon = Icons.Filled.MusicNote,
+                    selected = activeSection == DesktopSection.MUSIC,
+                    onClick = { sectionNavigation.open(DesktopSection.MUSIC) },
+                ),
+                // The Calendar is not shipped yet: it is still being brought up to the TV app's
+                // layout, so the section stays in the tree but has no way in from the menu.
+                if (DesktopSection.CALENDAR in DesktopShippedSections) {
+                    DesktopSidebarExtraItem(
+                        label = "Calendar",
+                        icon = Icons.Filled.DateRange,
+                        selected = activeSection == DesktopSection.CALENDAR,
+                        onClick = { sectionNavigation.open(DesktopSection.CALENDAR) },
                     )
+                } else {
+                    null
                 },
-            ),
-        )
+            ).filterNotNull()
+        }
+        val floatingNavigationItems = buildList {
+            add(
+                FloatingNavigationItem(
+                    selected = !sectionOpen && selectedTab == AppScreenTab.Home,
+                    onClick = { selectMainTab(AppScreenTab.Home) },
+                    icon = Icons.Filled.Home,
+                    label = stringResource(Res.string.compose_nav_home),
+                ),
+            )
+            add(
+                FloatingNavigationItem(
+                    selected = !sectionOpen && selectedTab == AppScreenTab.Search,
+                    onClick = { selectMainTab(AppScreenTab.Search) },
+                    drawable = Res.drawable.sidebar_search,
+                    label = stringResource(Res.string.compose_nav_search),
+                ),
+            )
+            add(
+                FloatingNavigationItem(
+                    selected = !sectionOpen && selectedTab == AppScreenTab.Library,
+                    onClick = { selectMainTab(AppScreenTab.Library) },
+                    drawable = Res.drawable.sidebar_library,
+                    label = stringResource(Res.string.compose_nav_library),
+                ),
+            )
+            extraItems.forEach { extra ->
+                add(
+                    FloatingNavigationItem(
+                        selected = extra.selected,
+                        onClick = extra.onClick,
+                        icon = extra.icon,
+                        label = extra.label,
+                    ),
+                )
+            }
+            add(
+                FloatingNavigationItem(
+                    selected = !sectionOpen && selectedTab == AppScreenTab.Settings,
+                    onClick = { selectMainTab(AppScreenTab.Settings) },
+                    label = stringResource(if (isDesktop) Res.string.compose_nav_settings else Res.string.compose_nav_profile),
+                    content = { onClick ->
+                        ProfileSwitcherTab(
+                            selected = !sectionOpen && selectedTab == AppScreenTab.Settings,
+                            onClick = onClick,
+                            onProfileSelected = onProfileSelected,
+                            onAddProfileRequested = onAddProfileRequested,
+                            hazeState = navBarHazeState,
+                            onPopupStateChanged = { isTopProfileSwitcherOpen = it },
+                            avatarSize = if (isDesktop && screenWidth < 800.dp) 26 else if (isDesktop && screenWidth > 1600.dp) 30 else 28,
+                            popupBelowAnchor = isDesktop || isTabletLayout,
+                        )
+                    },
+                ),
+            )
+        }
 
         Scaffold(
             modifier = Modifier
@@ -238,27 +317,35 @@ internal fun MainTabsDestination(
                     LocalNuvioBottomNavigationOverlayPadding provides if (useNativeBottomTabs) 49.dp else if (!isDesktop && !isTabletLayout && navBarStyleSetting != NavBarStyle.CLASSIC) 72.dp else 0.dp,
                     LocalNuvioNavBarScrollState provides navBarScrollState,
                 ) {
-                    AppTabHost(
-                        selectedTab = selectedTab,
-                        requests = requests,
-                        state = state.copy(
-                            tabsRouteActiveState = tabsRouteActiveState,
-                            topChromePadding = topChromePadding,
-                        ),
-                        actions = tabActions,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .then(if (requiresNavBarHaze) Modifier.hazeSource(state = navBarHazeState) else Modifier)
-                            .then(if (shouldAttachNestedScroll) Modifier.nestedScroll(navBarScrollState.nestedScrollConnection) else Modifier)
-                            .padding(innerPadding)
-                            .padding(start = contentStartPadding),
-                    )
+                    val mainContentModifier = Modifier
+                        .fillMaxSize()
+                        .then(if (requiresNavBarHaze) Modifier.hazeSource(state = navBarHazeState) else Modifier)
+                        .then(if (shouldAttachNestedScroll) Modifier.nestedScroll(navBarScrollState.nestedScrollConnection) else Modifier)
+                        .padding(innerPadding)
+                        .padding(start = contentStartPadding)
+                    if (sectionOpen && activeSection != null) {
+                        Box(modifier = mainContentModifier) {
+                            sectionNavigation?.content?.invoke(activeSection)
+                        }
+                    } else {
+                        AppTabHost(
+                            selectedTab = selectedTab,
+                            requests = requests,
+                            state = state.copy(
+                                tabsRouteActiveState = tabsRouteActiveState,
+                                topChromePadding = topChromePadding,
+                            ),
+                            actions = tabActions,
+                            modifier = mainContentModifier,
+                        )
+                    }
                 }
 
                 if (useDesktopSidebar) {
                     DesktopHoverSidebar(
                         selectedTab = selectedTab,
-                        onTabSelected = onTabSelected,
+                        onTabSelected = selectMainTab,
+                        extraItems = extraItems,
                         onProfileSelected = onProfileSelected,
                         onAddProfileRequested = onAddProfileRequested,
                         sidebarExpanded = isSidebarExpanded,

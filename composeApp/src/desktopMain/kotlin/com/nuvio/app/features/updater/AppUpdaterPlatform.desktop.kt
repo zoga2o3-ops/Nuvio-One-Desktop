@@ -53,11 +53,11 @@ actual object AppUpdaterPlatform {
         get() = currentOs != DesktopUpdaterOs.UNKNOWN && linuxInstallMethod != LinuxInstallMethod.FLATPAK
 
     actual val releaseSource: AppUpdateReleaseSource = AppUpdateReleaseSource(
-        owner = "NuvioMedia",
-        repo = "NuvioDesktop",
+        owner = "zoga2o3-ops",
+        repo = "nuvio-one-desktop",
         channelBranch = null,
         includePrereleases = true,
-        userAgent = "NuvioDesktop",
+        userAgent = "NuvioOneDesktop",
     )
 
     actual val assetSelector: AppUpdateAssetSelector
@@ -337,12 +337,20 @@ internal fun linuxInstallerCommand(
     updateFile: File,
     appImagePath: String?,
     currentPid: Long,
+): List<String> = linuxInstallerCommand(method, updateFile.absolutePath, appImagePath, currentPid)
+
+/** String overload keeps Linux command construction testable on non-Linux hosts. */
+internal fun linuxInstallerCommand(
+    method: LinuxInstallMethod,
+    updateFilePath: String,
+    appImagePath: String?,
+    currentPid: Long,
 ): List<String> {
     if (method == LinuxInstallMethod.APP_IMAGE && !appImagePath.isNullOrBlank()) {
-        return listOf("sh", "-c", appImageReplaceScript(updateFile.absolutePath, appImagePath, currentPid))
+        return listOf("sh", "-c", appImageReplaceScript(updateFilePath, appImagePath, currentPid))
     }
 
-    return listOf("xdg-open", updateFile.absolutePath)
+    return listOf("xdg-open", updateFilePath)
 }
 
 // An AppImage has no installer: updating one means replacing the file that is

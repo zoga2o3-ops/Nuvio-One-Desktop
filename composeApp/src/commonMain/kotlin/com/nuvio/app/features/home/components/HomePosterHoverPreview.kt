@@ -50,6 +50,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
@@ -106,7 +107,7 @@ import org.jetbrains.compose.resources.stringResource
 private const val HoverPreviewCloseDelayMillis = 120L
 private const val HoverPreviewEnterDurationMillis = 260
 private const val HoverPreviewExitDurationMillis = 170
-private const val HoverTrailerExtractionDebounceMillis = 1_000L
+private const val HoverTrailerExtractionDebounceMillis = 200L
 private val HoverPreviewWidth = 420.dp
 
 @OptIn(ExperimentalComposeUiApi::class)
@@ -140,9 +141,11 @@ internal fun HomePosterHoverPreview(
     val anchorInteractionSource = remember { MutableInteractionSource() }
     val previewInteractionSource = remember { MutableInteractionSource() }
     val anchorHovered by anchorInteractionSource.collectIsHoveredAsState()
-    val previewHovered by previewInteractionSource.collectIsHoveredAsState()
+    val previewCardHovered by previewInteractionSource.collectIsHoveredAsState()
     var previewVisible by remember(item.type, item.id) { mutableStateOf(false) }
     var popupMounted by remember(item.type, item.id) { mutableStateOf(false) }
+    // A trailer drawn by a native video window takes the mouse; over it still counts as over the card.
+    val previewHovered = previewCardHovered || (popupMounted && com.nuvio.app.core.ui.NativeVideoHover.hovered)
     var previewDismissedByScroll by remember(item.type, item.id) { mutableStateOf(false) }
     var trailerRequestId by remember(item.type, item.id) { mutableIntStateOf(0) }
     var trailerResolutionPending by remember(item.type, item.id) { mutableStateOf(false) }
@@ -470,13 +473,27 @@ private fun HomePosterPreviewCard(
             ),
             verticalArrangement = Arrangement.spacedBy(NuvioTokens.Space.s10),
         ) {
-            Text(
-                text = item.previewMetadataLine(),
-                style = MaterialTheme.typography.labelLarge,
-                color = tokens.colors.textSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = item.previewMetadataLine(),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = tokens.colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                // The rating opens the title on IMDb.
+                item.imdbRating?.trim()?.takeIf { it.isNotBlank() }?.let { rating ->
+                    val uriHandler = LocalUriHandler.current
+                    Text(
+                        text = "  •  IMDb $rating",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        modifier = Modifier.clickable { uriHandler.openUri(item.imdbLink()) },
+                    )
+                }
+            }
 
             item.genres
                 .take(3)
@@ -582,11 +599,15 @@ private fun MetaPreview.previewMetadataLine(): String =
             ?.let(::formatReleaseDateForDisplay)
             ?.takeIf { it.isNotBlank() }
             ?.let(::add)
-        imdbRating
-            ?.trim()
-            ?.takeIf { it.isNotBlank() }
-            ?.let { add("IMDb $it") }
     }.joinToString(" • ")
+
+/** Opens the title on IMDb: its page when the id is an IMDb id, otherwise a search for its name. */
+private fun MetaPreview.imdbLink(): String =
+    if (id.startsWith("tt")) {
+        "https://www.imdb.com/title/$id/"
+    } else {
+        "https://www.imdb.com/find/?q=" + name.trim().replace(" ", "+")
+    }
 
 private class HomePosterPreviewPositionProvider(
     private val edgeMarginPx: Int,

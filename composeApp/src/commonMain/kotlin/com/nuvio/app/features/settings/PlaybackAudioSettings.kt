@@ -67,6 +67,7 @@ internal fun PlaybackAudioSettings(
                         onCheckedChange = PlayerSettingsRepository::setRememberAudioDelayPerDevice,
                     )
                 }
+                DesktopAudioNightModeRow(isTablet = isTablet)
             }
         }
 

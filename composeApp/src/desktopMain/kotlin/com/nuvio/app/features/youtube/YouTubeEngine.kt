@@ -263,6 +263,31 @@ internal object YouTubeEngine {
             .toList()
     }
 
+    /**
+     * Search results across several pages: the first page, then YouTube's continuations, up to [maxPages].
+     * [search] only returns the first page, which is about 16 results.
+     */
+    suspend fun searchPaged(query: String, options: Int, maxPages: Int = 12, maxItems: Int = 150): List<YouTubeVideoItem> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val first = (if (options == 0) manager.contentService.getSearch(query) else manager.contentService.getSearch(query, options)).orEmpty()
+        val groups = first.toMutableList()
+        var last: MediaGroup? = first.lastOrNull { it.mediaItems?.isNotEmpty() == true }
+        var pages = 1
+        while (last != null && pages < maxPages && groups.sumOf { it.mediaItems?.size ?: 0 } < maxItems) {
+            val current: MediaGroup = last
+            val next = runCatching { manager.contentService.continueGroup(current) }.getOrNull() ?: break
+            if (next.mediaItems.isNullOrEmpty()) break
+            groups += next
+            last = next
+            pages += 1
+        }
+        groups.asSequence()
+            .flatMap { group -> (group.mediaItems ?: emptyList()).asSequence() }
+            .mapNotNull { it.toVideoItem() }
+            .distinctBy { it.videoId }
+            .toList()
+    }
+
     suspend fun home(): List<YouTubeFeed> = feeds(continuationKey = "home") {
         manager.contentService.home
     }
@@ -341,7 +366,7 @@ internal object YouTubeEngine {
     }
 
     suspend fun subscribedChannels(order: YouTubeChannelOrder = YouTubeChannelOrder.DEFAULT): List<YouTubeFeed> =
-        singleFeed(continuationKey = "channels") {
+        singleFeed(continuationKey = "channels", asChannels = true) {
             when (order) {
                 YouTubeChannelOrder.DEFAULT -> manager.contentService.getSubscribedChannelsObserve()
                 YouTubeChannelOrder.NEW_CONTENT -> manager.contentService.getSubscribedChannelsByNewContentObserve()
@@ -608,21 +633,32 @@ internal object YouTubeEngine {
         continuationKey: String? = null,
         minItems: Int = 0,
         maxContinuePages: Int = 0,
+        asChannels: Boolean = false,
         loader: () -> MediaGroup?,
     ): List<YouTubeFeed> =
         withContext(Dispatchers.IO) {
             ensureInitialized()
-            val group = runCatching { loader() }.getOrNull() ?: run {
+            val label = continuationKey ?: "feed"
+            val group = runCatching { loader() }
+                .onFailure { OneTubeDebugLog.line("$label failed: ${it.javaClass.simpleName}: ${it.message}") }
+                .getOrNull() ?: run {
+                OneTubeDebugLog.line("$label came back empty")
                 if (continuationKey != null) continuationGroups.remove(continuationKey)
                 return@withContext emptyList()
             }
-            var feed = group.toFeed()
+            var feed = group.toFeed(asChannels)
+            if (continuationKey == "channels") {
+                OneTubeDebugLog.line("channels raw: ${group.mediaItems?.size ?: 0} items, ${feed.items.size} mapped")
+                group.mediaItems.orEmpty().take(3).forEach { raw ->
+                    OneTubeDebugLog.line("channel sample: type=${raw.type} channelId=${raw.channelId} reloadPageKey=${raw.reloadPageKey} videoId=${raw.videoId} playlistId=${raw.playlistId} title=${raw.title}")
+                }
+            }
             var current = group
             var pages = 0
             while (feed.items.size < minItems && pages < maxContinuePages) {
                 val next = runCatching { manager.contentService.continueGroup(current) }.getOrNull()
                     ?: break
-                val nextFeed = next.toFeed()
+                val nextFeed = next.toFeed(asChannels)
                 if (nextFeed.items.isEmpty()) break
                 val merged = (feed.items + nextFeed.items)
                     .distinctBy { "${it.kind}:${it.videoId}" }
@@ -650,6 +686,18 @@ internal object YouTubeEngine {
             if (feed.items.isNotEmpty()) additions += feed
         }
         additions
+    }
+
+    /** "1.2M views · 3 days ago" for a video, from its own metadata; null when YouTube has neither. */
+    suspend fun videoStats(videoId: String): String? = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val metadata = runCatching { manager.mediaItemService.getMetadata(videoId) }
+            .onFailure { OneTubeDebugLog.line("stats $videoId failed: ${it.javaClass.simpleName}: ${it.message}") }
+            .getOrNull() ?: return@withContext null
+        OneTubeDebugLog.line("stats $videoId: views=${metadata.viewCount} date=${metadata.publishedDate}")
+        val views = metadata.viewCount?.takeIf { it.isNotBlank() }
+        val date = metadata.publishedDate?.takeIf { it.isNotBlank() }
+        listOfNotNull(views, date).joinToString(" · ").takeIf { it.isNotBlank() }
     }
 
     suspend fun details(videoId: String): YouTubeDetails = withContext(Dispatchers.IO) {
@@ -985,16 +1033,34 @@ internal object YouTubeEngine {
     /** Removes every signed-in YouTube account from this app. */
     suspend fun signOutAll() = withContext(Dispatchers.IO) {
         ensureInitialized()
-        manager.signInService.accounts.orEmpty().toList().forEach { manager.signInService.removeAccount(it) }
+        val accounts = manager.signInService.accounts.orEmpty().toList()
+        OneTubeDebugLog.line("signOutAll removing ${accounts.size} account(s)")
+        accounts.forEach { manager.signInService.removeAccount(it) }
     }
 
-    private fun MediaGroup.toFeed(): YouTubeFeed =
+    private fun MediaGroup.toFeed(asChannels: Boolean = false): YouTubeFeed =
         YouTubeFeed(
             title = title.orEmpty(),
-            items = (mediaItems ?: emptyList()).mapNotNull { it.toVideoItem() },
+            items = (mediaItems ?: emptyList()).mapNotNull { it.toVideoItem(asChannels) },
         )
 
-    private fun MediaItem.toVideoItem(): YouTubeVideoItem? {
+    private fun MediaItem.toVideoItem(asChannels: Boolean = false): YouTubeVideoItem? {
+        // The Channels grid: YouTube gives each subscribed channel only a browse key, with no channel or video id.
+        if (asChannels && channelId == null && videoId == null && playlistId == null) {
+            val key = reloadPageKey ?: return null
+            return YouTubeVideoItem(
+                videoId = key,
+                title = title ?: "Channel",
+                // The card's round badge shows the first letter of the author, so the channel name goes here too.
+                author = title ?: "Channel",
+                thumbnailUrl = cardImageUrl,
+                durationMs = 0L,
+                isLive = false,
+                kind = YouTubeItemKind.CHANNEL,
+                reloadPageKey = key,
+                sourceItem = this,
+            )
+        }
         val kind = when (type) {
             MediaItem.TYPE_CHANNEL -> YouTubeItemKind.CHANNEL
             MediaItem.TYPE_PLAYLIST -> YouTubeItemKind.PLAYLIST

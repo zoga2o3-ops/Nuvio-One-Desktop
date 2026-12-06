@@ -1614,6 +1614,37 @@ button:disabled {
   cursor: pointer;
 }
 
+.storyboard-preview {
+  position: absolute;
+  bottom: calc(var(--slider-bottom) + 30px);
+  transform: translateX(-50%);
+  pointer-events: none;
+  padding: 4px 4px 3px;
+  border-radius: 8px;
+  background: rgba(8, 8, 12, .92);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .55);
+  z-index: 6;
+}
+
+.storyboard-preview[hidden] {
+  display: none;
+}
+
+.storyboard-frame {
+  background-repeat: no-repeat;
+  border-radius: 5px;
+  background-color: rgba(255, 255, 255, .04);
+}
+
+.storyboard-time {
+  display: block;
+  padding-top: 2px;
+  text-align: center;
+  font-size: var(--meta, 12px);
+  color: rgba(255, 255, 255, .92);
+  font-variant-numeric: tabular-nums;
+}
+
 .scrub::-webkit-slider-runnable-track {
   height: 10px;
   border-radius: 999px;
@@ -3760,4 +3791,12 @@ svg {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* Music video inline: only the app's own buttons show; full screen brings the controls back. */
+.player.native-hidden {
+  visibility: hidden;
+}
+.player.native-hidden > * {
+  display: none !important;
 }

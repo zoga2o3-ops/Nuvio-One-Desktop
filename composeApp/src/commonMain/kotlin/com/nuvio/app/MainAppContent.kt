@@ -111,6 +111,8 @@ import com.nuvio.app.features.downloads.DownloadsRepository
 import com.nuvio.app.features.home.HomeCatalogSection
 import com.nuvio.app.features.home.HomeCatalogSettingsRepository
 import com.nuvio.app.features.home.HomeRepository
+import com.nuvio.app.features.home.HomeYouTubeContinueWatchingSource
+import com.nuvio.app.features.home.OneTubeParentMetaType
 import com.nuvio.app.features.home.buildAddonCatalogRefreshSignature
 import com.nuvio.app.features.home.opensDetails
 import com.nuvio.app.features.home.components.shouldBlurContinueWatchingArtwork
@@ -1164,6 +1166,7 @@ internal fun MainAppContent(
             LibrarySourceMode.TRAKT -> stringResource(Res.string.compose_catalog_subtitle_trakt_library)
             LibrarySourceMode.SIMKL -> stringResource(Res.string.compose_catalog_subtitle_simkl_library)
                                     LibrarySourceMode.MDBLIST -> stringResource(Res.string.library_mdblist_title)
+                                    LibrarySourceMode.WETRAKR -> stringResource(Res.string.library_wetrakr_title)
         }
 
         val resolveLibrarySectionTitle = rememberLibrarySectionTitleResolver()
@@ -1295,7 +1298,12 @@ internal fun MainAppContent(
 
         val onContinueWatchingRemove: (ContinueWatchingItem) -> Unit = { item ->
             continueWatchingDisintegrationRequests.arm(continueWatchingItemKey(item))
-            if (item.isNextUp) {
+            if (item.parentMetaType.equals(OneTubeParentMetaType, ignoreCase = true)) {
+                // A OneTube card leaves the Home row only. Its entry in OneTube's History and the
+                // YouTube account's watch history are untouched: there is no per-video delete in
+                // the account API, and removing progress here would destroy real history.
+                HomeYouTubeContinueWatchingSource.hide(item.videoId)
+            } else if (item.isNextUp) {
                 ContinueWatchingPreferencesRepository.addDismissedNextUpKey(
                     nextUpDismissKey(
                         item.parentMetaId,
@@ -1969,7 +1977,11 @@ internal fun MainAppContent(
                 selectedContinueWatchingZoomAnchor?.let { anchor ->
                     key(item.videoId, anchor) {
                         val showManualPlayOption = StreamAutoPlayPolicy.isEffectivelyEnabled(playerSettingsUiState) && canSelectContinueWatchingStreams(item)
-                        val showDetailsOption = !item.isCloudLibraryContinueWatchingItem()
+                        // A OneTube card is a YouTube video: it has no details page, stream list or
+                        // watched state, so the overlay offers only Remove. This is the path used
+                        // when the card zooms; the bottom sheet below is the fallback.
+                        val oneTube = item.isOneTubeCard()
+                        val showDetailsOption = !item.isCloudLibraryContinueWatchingItem() && !oneTube
                         NuvioPosterZoomActionOverlay(
                             imageUrl = cloudLibraryDisplayArtworkUrl(anchor.imageUrl ?: item.poster ?: item.imageUrl),
                             title = item.title,
@@ -1999,7 +2011,7 @@ internal fun MainAppContent(
                                         ),
                                     )
                                 }
-                                if (showManualPlayOption) {
+                                if (showManualPlayOption && !oneTube) {
                                     add(
                                         PosterZoomOverlayAction(
                                             icon = Icons.Default.PlayArrow,
@@ -2008,7 +2020,7 @@ internal fun MainAppContent(
                                         ),
                                     )
                                 }
-                                if (!item.isNextUp && canPlayContinueWatching(item)) {
+                                if (!oneTube && !item.isNextUp && canPlayContinueWatching(item)) {
                                     add(
                                         PosterZoomOverlayAction(
                                             icon = Icons.Default.Replay,
@@ -2017,7 +2029,7 @@ internal fun MainAppContent(
                                         ),
                                     )
                                 }
-                                if (item.canMarkWatched()) {
+                                if (!oneTube && item.canMarkWatched()) {
                                     add(
                                         PosterZoomOverlayAction(
                                             icon = Icons.Default.CheckCircle,
@@ -2049,6 +2061,9 @@ internal fun MainAppContent(
                 item = selectedContinueWatchingForActions.takeIf { selectedContinueWatchingZoomAnchor == null },
                 showManualPlayOption = StreamAutoPlayPolicy.isEffectivelyEnabled(playerSettingsUiState) &&
                     selectedContinueWatchingForActions?.let(::canSelectContinueWatchingStreams) == true,
+                // A OneTube card is a YouTube video, not a library title: its sheet offers only
+                // Remove, which hides it from the Home row.
+                removeOnly = selectedContinueWatchingForActions?.isOneTubeCard() == true,
                 showDetailsOption = selectedContinueWatchingForActions?.isCloudLibraryContinueWatchingItem() != true,
                 onDismiss = { selectedContinueWatchingForActions = null },
                 onOpenDetails = {

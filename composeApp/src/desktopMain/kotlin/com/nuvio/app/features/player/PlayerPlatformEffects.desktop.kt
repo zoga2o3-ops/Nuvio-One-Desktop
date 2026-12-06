@@ -52,11 +52,6 @@ actual fun ManagePlayerPictureInPicture(
         DesktopPlayerPictureInPicture.update(isPlaying = isPlaying, videoSize = videoSize)
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            DesktopPlayerPictureInPicture.clear()
-        }
-    }
 }
 
 @Composable

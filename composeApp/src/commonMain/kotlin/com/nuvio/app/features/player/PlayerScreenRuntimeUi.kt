@@ -78,6 +78,10 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
         onDispose { systemBackRegistration(null) }
     }
     val isInPip = rememberIsInPictureInPicture()
+    // The floating window keeps playing on its own, so the page steps aside and the rest of the app is usable.
+    LaunchedEffect(isInPip) {
+        if (isInPip) runtime.requestBack()
+    }
     val displayedPositionMs = scrubbingPositionMs ?: playbackSnapshot.positionMs
     val seasonNumber = activeSeasonNumber
     val episodeNumber = activeEpisodeNumber
@@ -304,6 +308,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
         )
     }
     val playerControlsState = PlayerControlsState(
+        isAnimeContent = (contentType ?: parentMetaType).equals("anime", ignoreCase = true),
         chapters = controlChapters,
         chapterTitleEnabled = playerSettingsUiState.chapterTitleEnabled,
         chaptersLabel = stringResource(Res.string.compose_player_chapters),
@@ -329,6 +334,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
         resizeModeLabel = stringResource(resizeMode.labelRes),
         playbackSpeedLabel = formatPlaybackSpeedLabel(playbackSnapshot.playbackSpeed),
         holdToSpeedEnabled = playerSettingsUiState.holdToSpeedEnabled && !partyControls.synced,
+        osdClockEnabled = playerSettingsUiState.osdClockEnabled,
         holdToSpeedValue = playerSettingsUiState.holdToSpeedValue,
         subtitlesLabel = stringResource(Res.string.compose_player_subs),
         audioLabel = stringResource(Res.string.compose_player_audio),
@@ -991,6 +997,12 @@ private fun PlayerScreenRuntime.handlePlayerControlsAction(action: PlayerControl
             }
         }
         PlayerControlsAction.RevealLockedOverlay -> revealLockedOverlay()
+        // Music video buttons: handled by the music player, not here.
+        PlayerControlsAction.MusicShuffle,
+        PlayerControlsAction.MusicRepeat,
+        PlayerControlsAction.MusicQueue,
+        PlayerControlsAction.MusicPlaylist,
+        PlayerControlsAction.MusicArtist -> return false
         PlayerControlsAction.Back -> requestBack()
         PlayerControlsAction.TogglePlayback -> return toggleFromNativeControls()
         PlayerControlsAction.KeyboardTogglePlayback -> return toggleFromNativeControls(revealControls = false)

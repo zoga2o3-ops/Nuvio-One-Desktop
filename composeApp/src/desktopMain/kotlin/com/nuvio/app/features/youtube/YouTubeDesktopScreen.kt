@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -87,6 +88,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -106,13 +108,23 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
+import com.nuvio.app.features.iptv.MultiviewTile
+import com.nuvio.app.features.iptv.PlaybackTarget
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import com.nuvio.app.core.ui.NuvioAsyncImage
 import com.nuvio.app.core.ui.isFullscreenActionActive
 import com.nuvio.app.core.ui.toggleFullscreenAction
@@ -191,6 +203,10 @@ private sealed interface YouTubeOverlay {
     ) : YouTubeOverlay
 }
 
+/** A real Short: the Shorts list also holds some full-length videos, which are longer than a Short can be. */
+private fun YouTubeVideoItem.isShortClip(): Boolean =
+    isShorts && (durationMs <= 0L || durationMs <= 180_000L)
+
 private fun formatDuration(seconds: Long): String {
     if (seconds <= 0) return ""
     val hours = seconds / 3600
@@ -223,8 +239,17 @@ private fun selectPreferredAudioTrack(
 }
 
 @Composable
-internal fun YouTubeDesktopScreen(onBack: () -> Unit) {
-    YouTubeApp(onBack = onBack, music = false)
+internal fun YouTubeDesktopScreen(
+    onBack: () -> Unit,
+    initialVideo: YouTubeVideoItem? = null,
+    onInitialVideoHandled: () -> Unit = {},
+) {
+    YouTubeApp(
+        onBack = onBack,
+        music = false,
+        initialVideo = initialVideo,
+        onInitialVideoHandled = onInitialVideoHandled,
+    )
 }
 
 @Composable
@@ -232,6 +257,8 @@ private fun YouTubeApp(
     onBack: () -> Unit,
     music: Boolean,
     onPlayMusic: ((YouTubeVideoItem) -> Unit)? = null,
+    initialVideo: YouTubeVideoItem? = null,
+    onInitialVideoHandled: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
@@ -316,6 +343,9 @@ private fun YouTubeApp(
     var storyboardPreviews by remember { mutableStateOf(YouTubeSettingsStore.storyboardPreviews) }
     var liveChatEnabled by remember { mutableStateOf(YouTubeSettingsStore.liveChat) }
     var settingsOpen by remember { mutableStateOf(false) }
+    var multiviewOpen by remember { mutableStateOf(false) }
+    // Bumped by the refresh button to load the current tab's feed again.
+    var feedRevision by remember { mutableStateOf(0) }
     var videoQueue by remember { mutableStateOf<List<YouTubeVideoItem>>(emptyList()) }
     var videoQueueIndex by remember { mutableStateOf(-1) }
 
@@ -353,10 +383,24 @@ private fun YouTubeApp(
     }
 
     LaunchedEffect(Unit) {
-        signedIn = runCatching { YouTubeEngine.isSignedIn() }.getOrDefault(false)
-        if (signedIn) {
-            loadAccounts()
+        // The saved sign-in is restored on a background thread, so the first check can run before it is ready.
+        // Re-check a few times instead of trusting one answer, and log each attempt so a report shows what happened.
+        val attempts = 6
+        for (attempt in 1..attempts) {
+            val isSigned = runCatching { YouTubeEngine.isSignedIn() }.getOrDefault(false)
+            OneTubeDebugLog.line("youtube sign-in check $attempt/$attempts isSigned=$isSigned")
+            if (isSigned) {
+                signedIn = true
+                loadAccounts()
+                break
+            }
+            if (attempt < attempts) delay(1_500L)
         }
+        if (!signedIn) {
+            val saved = runCatching { YouTubeEngine.accounts().size }.getOrDefault(-1)
+            OneTubeDebugLog.line("youtube not signed in after startup checks; saved accounts=$saved")
+        }
+        // Not signed in: leave any saved account alone. Only an explicit sign-out may remove accounts.
     }
 
     LaunchedEffect(Unit) {
@@ -379,12 +423,20 @@ private fun YouTubeApp(
         scope.launch {
             runCatching {
                 YouTubeEngine.startSignIn(
-                    onCode = { signInCode = it },
+                    onCode = { code ->
+                        signInCode = code
+                        // Open Google's device page with the code already in the link; the user only signs in and approves.
+                        uriHandler.openUri("https://www.google.com/device?user_code=${code.filterNot { it.isWhitespace() }}")
+                    },
                     onComplete = {
                         signInCode = null
                         signInDisposable = null
                         signedIn = true
-                        scope.launch { loadAccounts() }
+                        scope.launch {
+                            loadAccounts()
+                            // More than one profile on the account: let the user pick which one to use right after sign-in.
+                            if (accounts.size > 1) accountsOpen = true
+                        }
                     },
                     onError = {
                         signInCode = null
@@ -490,13 +542,23 @@ private fun YouTubeApp(
             YouTubeItemKind.VIDEO -> if (music && onPlayMusic != null) {
                 onPlayMusic(item)
             } else {
-                openVideo(item)
+                // A Short queues every Short on screen, so Back and Forward move through them.
+                openVideo(item, if (item.isShortClip()) feeds.flatMap { it.items }.filter { it.isShortClip() }.distinctBy { it.videoId } else null)
             }
             YouTubeItemKind.CHANNEL -> {
-                overlay = YouTubeOverlay.Channel(
-                    title = item.title,
-                    channelId = item.channelId ?: item.videoId,
-                )
+                overlay = if (item.channelId == null && item.reloadPageKey != null) {
+                    // A subscribed-channel card from the Channels grid: it opens by its browse key, not a channel id.
+                    YouTubeOverlay.Playlist(
+                        title = item.title,
+                        playlistId = item.videoId,
+                        reloadPageKey = item.reloadPageKey,
+                    )
+                } else {
+                    YouTubeOverlay.Channel(
+                        title = item.title,
+                        channelId = item.channelId ?: item.videoId,
+                    )
+                }
             }
 
             YouTubeItemKind.PLAYLIST -> {
@@ -507,6 +569,12 @@ private fun YouTubeApp(
                 )
             }
         }
+    }
+
+    LaunchedEffect(initialVideo?.videoId) {
+        val video = initialVideo ?: return@LaunchedEffect
+        if (!music) openVideo(video)
+        onInitialVideoHandled()
     }
 
     fun openChannel(channelId: String, name: String) {
@@ -697,17 +765,15 @@ private fun YouTubeApp(
                 playlistLoading = true
                 playlistError = null
                 playlistFeed = null
-                runCatching { YouTubeEngine.playlist(current.playlistId) }
-                    .onSuccess { primary ->
-                        playlistFeed = if (primary.items.isNotEmpty()) {
-                            primary
-                        } else {
-                            current.reloadPageKey?.let { key ->
-                                runCatching { YouTubeEngine.group(key) }.getOrNull()
-                            } ?: primary
-                        }
-                    }
-                    .onFailure { playlistError = it.message ?: "Could not load this playlist." }
+                val primary = runCatching { YouTubeEngine.playlist(current.playlistId) }.getOrNull()
+                playlistFeed = if (primary != null && primary.items.isNotEmpty()) {
+                    primary
+                } else {
+                    current.reloadPageKey?.let { key ->
+                        runCatching { YouTubeEngine.group(key) }.getOrNull()
+                    } ?: primary
+                }
+                if (playlistFeed == null) playlistError = "Could not load this playlist."
                 playlistLoading = false
             }
 
@@ -757,7 +823,7 @@ private fun YouTubeApp(
         }
     }
 
-    LaunchedEffect(tab, signedIn, accountRevision, notificationRevision, libraryRevision, channelOrder) {
+    LaunchedEffect(tab, signedIn, accountRevision, notificationRevision, libraryRevision, channelOrder, feedRevision) {
         hasMoreFeed = tab != YouTubeTab.SEARCH && tab != YouTubeTab.NOTIFICATIONS
         loadingMoreFeed = false
         if (tab == YouTubeTab.SEARCH) return@LaunchedEffect
@@ -788,8 +854,16 @@ private fun YouTubeApp(
                 YouTubeTab.SEARCH -> emptyList()
             }
         }
-            .onSuccess { feeds = it }
-            .onFailure { feedError = it.message ?: "Could not load this feed." }
+            .onSuccess {
+                if (tab == YouTubeTab.CHANNELS) {
+                    OneTubeDebugLog.line("channels tab: ${it.sumOf { feed -> feed.items.size }} channels in ${it.size} feeds, order=$channelOrder")
+                }
+                feeds = it
+            }
+            .onFailure {
+                if (tab == YouTubeTab.CHANNELS) OneTubeDebugLog.line("channels tab failed: ${it.javaClass.simpleName}: ${it.message}")
+                feedError = it.message ?: "Could not load this feed."
+            }
         feedLoading = false
     }
 
@@ -928,6 +1002,24 @@ private fun YouTubeApp(
                             )
                         }
                         if (YouTubeSettingsStore.headerClock) OneTubeHeaderClock()
+                        if (tab == YouTubeTab.SHORTS) {
+                            IconButton(onClick = { feedRevision++ }) {
+                                Icon(
+                                    Icons.Filled.Refresh,
+                                    contentDescription = "Refresh Shorts",
+                                    tint = YouTubeTextMuted,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                        IconButton(onClick = { multiviewOpen = true }) {
+                            Icon(
+                                Icons.Filled.GridView,
+                                contentDescription = "Multiview",
+                                tint = YouTubeTextMuted,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                         IconButton(onClick = { settingsOpen = true }) {
                             Icon(
                                 Icons.Filled.Settings,
@@ -1152,6 +1244,24 @@ private fun YouTubeApp(
                     commentsNewest = commentsNewest,
                     canSortComments = details?.newestCommentsKey != null,
                     onCommentSortChange = ::selectCommentSort,
+                    queueIndex = videoQueueIndex,
+                    queueCount = videoQueue.size,
+                    onQueueJump = { index ->
+                        val target = videoQueue.getOrNull(index)
+                        if (target != null && index != videoQueueIndex) {
+                            videoQueueIndex = index
+                            openVideo(target, videoQueue)
+                        }
+                    },
+                    queuePrevious = videoQueue.getOrNull(videoQueueIndex - 1),
+                    onQueuePrevious = {
+                        val previousIndex = videoQueueIndex - 1
+                        val previous = videoQueue.getOrNull(previousIndex)
+                        if (previous != null) {
+                            videoQueueIndex = previousIndex
+                            openVideo(previous, videoQueue)
+                        }
+                    },
                     queueNext = videoQueue.getOrNull(videoQueueIndex + 1),
                     onQueueNext = {
                         val nextIndex = videoQueueIndex + 1
@@ -1276,6 +1386,14 @@ private fun YouTubeApp(
                         }
                     }
                     when {
+                        multiviewOpen -> YouTubeMultiview(
+                            candidates = shownFeeds.flatMap { it.items }
+                                .filter { it.kind == YouTubeItemKind.VIDEO }
+                                .distinctBy { it.videoId },
+                            onClose = { multiviewOpen = false },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+
                         tab == YouTubeTab.SEARCH -> SearchPane(
                             modifier = Modifier.fillMaxSize(),
                             onOpen = ::openItem,
@@ -1482,8 +1600,13 @@ private fun YouTubeApp(
                         fontWeight = FontWeight.Bold,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = { uriHandler.openUri("https://yt.be/activate") }) {
-                            Text("Open activation page")
+                        TextButton(
+                            onClick = {
+                                // The Google device page reads the code from the link, so the code is already filled in.
+                                uriHandler.openUri("https://www.google.com/device?user_code=${code.filterNot { it.isWhitespace() }}")
+                            },
+                        ) {
+                            Text("Open sign-in page")
                         }
                         TextButton(onClick = { clipboard.setText(AnnotatedString(code)) }) {
                             Text("Copy code")
@@ -1713,12 +1836,16 @@ private fun SearchPane(
             color = Color.LightGray,
         )
 
-        LazyColumn(
+        // Results as cards, like the other tabs: thumbnails, titles, views and dates.
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(260.dp),
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            items(results, key = { it.videoId }) { item ->
-                VideoRow(item = item, onClick = { onOpen(item) })
+            items(count = results.size, key = { index -> results[index].videoId }) { index ->
+                val item = results[index]
+                HomeVideoCard(item = item, onClick = { onOpen(item) })
             }
         }
     }
@@ -2213,11 +2340,22 @@ private fun HomeVideoCard(item: YouTubeVideoItem, onClick: () -> Unit) {
                 Modifier.size(34.dp).clip(CircleShape).background(YouTubePanelRaised),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    item.author?.trim()?.take(1)?.uppercase(Locale.US).orEmpty().ifBlank { "?" },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color(0xFFD5D5DF),
-                )
+                // A channel card shows its own art in the circle; other cards show the author's initial.
+                val channelArt = item.thumbnailUrl?.takeIf { item.kind == YouTubeItemKind.CHANNEL && it.isNotBlank() }
+                if (channelArt != null) {
+                    AsyncImage(
+                        model = channelArt,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                } else {
+                    Text(
+                        item.author?.trim()?.take(1)?.uppercase(Locale.US).orEmpty().ifBlank { "?" },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color(0xFFD5D5DF),
+                    )
+                }
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
@@ -2802,6 +2940,22 @@ private fun PlaylistPane(
     LaunchedEffect(feed) {
         DeArrowDesktop.requestItems(feed?.items.orEmpty())
     }
+    // Views and post date for each video, fetched once per video: the playlist and channel listings don't carry them.
+    val videoStats = remember { mutableStateMapOf<String, String>() }
+    LaunchedEffect(feed) {
+        val missing = feed?.items.orEmpty()
+            .filter { it.kind == YouTubeItemKind.VIDEO && it.videoId !in videoStats }
+            .map { it.videoId }
+            .distinct()
+            .take(40)
+        kotlinx.coroutines.coroutineScope {
+            missing.forEach { id ->
+                launch {
+                    YouTubeEngine.videoStats(id)?.let { videoStats[id] = it }
+                }
+            }
+        }
+    }
     Column(modifier) {
         Row(
             Modifier.fillMaxWidth().padding(18.dp),
@@ -2844,16 +2998,19 @@ private fun PlaylistPane(
                 Text("This playlist has no videos.", color = Color.LightGray)
             }
 
-            else -> LazyColumn(
+            else -> LazyVerticalGrid(
+                GridCells.Adaptive(240.dp),
                 Modifier.fillMaxSize(),
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(18.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                itemsIndexed(feed.items, key = { index, item -> "$index:${item.videoId}" }) { _, item ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.weight(1f)) {
-                            VideoRow(item = item, onClick = { onOpen(item, queue) })
-                        }
+                items(count = feed.items.size) { index ->
+                    val item = feed.items[index]
+                    // Views and post date from the lookup replace the badge-only line the listing gives.
+                    val shown = videoStats[item.videoId]?.let { item.copy(metadata = it) } ?: item
+                    Column {
+                        HomeVideoCard(item = shown, onClick = { onOpen(item, queue) })
                         if (canEdit && item.kind == YouTubeItemKind.VIDEO) {
                             TextButton(onClick = { onRemoveItem(item) }) { Text("Remove") }
                         }
@@ -2863,6 +3020,201 @@ private fun PlaylistPane(
         }
     }
 }
+
+/**
+ * Four videos at once, in a 2x2 grid, like Live TV's multiview. Each tile picks a video from the list
+ * on screen; only the tile with sound plays audio. The buttons sit under each tile, as in Live TV.
+ */
+@Composable
+private fun YouTubeMultiview(
+    candidates: List<YouTubeVideoItem>,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scope = rememberCoroutineScope()
+    var tiles by remember { mutableStateOf<List<PlaybackTarget?>>(List(4) { null }) }
+    var soundIndex by remember { mutableStateOf(0) }
+    var pickingFor by remember { mutableStateOf<Int?>(null) }
+    var query by remember { mutableStateOf("") }
+    // The video windows sit above Compose, so they step aside while the picker is open.
+    com.nuvio.app.core.ui.CoverNativeVideo(covering = pickingFor != null)
+
+    Column(modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Multiview", color = Color.LightGray, style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = onClose) { Text("Close multiview") }
+        }
+        listOf(0, 2).forEach { first ->
+            Row(
+                Modifier.fillMaxWidth().weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                listOf(first, first + 1).forEach { index ->
+                    MultiviewTile(
+                        target = tiles[index],
+                        hasSound = index == soundIndex && tiles[index] != null,
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        onSound = { soundIndex = index },
+                        onChoose = {
+                            query = ""
+                            pickingFor = index
+                        },
+                        chooseLabel = "Search",
+                        emptyLabel = "Search videos",
+                        showPause = true,
+                    )
+                }
+            }
+        }
+    }
+
+    pickingFor?.let { slot ->
+        YouTubeTileSearch(
+            onDismiss = { pickingFor = null },
+            onPick = { item ->
+                pickingFor = null
+                scope.launch {
+                    runCatching {
+                        // Through the stream proxy, as the OneTube player's streams are: YouTube throttles
+                        // a plain download, which left some tiles stalled.
+                        YouTubeStreamProxy.wrapPlayback(
+                            YouTubeEngine.resolvePlayback(item, music = false, maxHeight = 720),
+                        )
+                    }.onSuccess { playback ->
+                        tiles = tiles.toMutableList().also {
+                            it[slot] = PlaybackTarget(
+                                url = playback.videoUrl,
+                                headers = playback.headers,
+                                title = playback.title,
+                                audioUrl = playback.audioUrl,
+                            )
+                        }
+                    }
+                }
+            },
+        )
+    }
+}
+
+/** A YouTube search with thumbnail cards, like the Search tab. Picking a card puts that video in the tile. */
+@Composable
+private fun YouTubeTileSearch(
+    onDismiss: () -> Unit,
+    onPick: (YouTubeVideoItem) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var query by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<YouTubeVideoItem>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var searched by remember { mutableStateOf(false) }
+
+    fun runSearch() {
+        val text = query.trim()
+        if (text.isEmpty()) return
+        scope.launch {
+            loading = true
+            error = null
+            // The same plain search the Search tab uses, which returns about 100 results; only videos are kept.
+            runCatching { YouTubeEngine.search(text) }
+                .onSuccess { found ->
+                    results = found.filter { it.kind == YouTubeItemKind.VIDEO && !it.isLive }
+                    searched = true
+                }
+                .onFailure { error = it.message ?: "Search failed." }
+            loading = false
+        }
+    }
+
+    // The window is sized to this panel (not the platform default), with a margin around it.
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier.padding(32.dp).width(1120.dp).height(640.dp).background(YouTubePanel).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    label = { Text("Search YouTube") },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { runSearch() }),
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { runSearch() }) { Text("Search") }
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+            when {
+                loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+
+                error != null -> Text(error.orEmpty(), color = MaterialTheme.colorScheme.error)
+
+                results.isEmpty() -> Text(
+                    if (searched) "No videos found." else "Type a search to find a video.",
+                    color = Color.LightGray,
+                )
+
+                else -> LazyVerticalGrid(
+                    GridCells.Fixed(4),
+                    Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(count = results.size) { index ->
+                        val item = results[index]
+                        HomeVideoCard(item = item, onClick = { onPick(item) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * A slider through the Shorts on screen: the thumb sits on the current Short, and letting go of it opens the
+ * Short at that position. Dragging left goes back, dragging right goes forward.
+ */
+@Composable
+private fun ShortsQueueSlider(index: Int, count: Int, onJump: (Int) -> Unit) {
+    if (count < 2 || index < 0) return
+    var position by remember(index, count) { mutableStateOf(index.toFloat()) }
+    androidx.compose.material3.Slider(
+        value = position,
+        onValueChange = { position = it },
+        onValueChangeFinished = { onJump(Math.round(position)) },
+        valueRange = 0f..(count - 1).toFloat(),
+        steps = count - 2,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 40.dp),
+    )
+}
+
+/**
+ * The subtitle tracks to offer, like the TV app: only the viewer's preferred languages. With no preference set,
+ * or none of the video's tracks match, every track is offered so the menu is never empty.
+ */
+private fun oneTubeVisibleSubtitles(tracks: List<YouTubeSubtitle>): List<YouTubeSubtitle> {
+    // Every track is offered for now: filtering by the language preference hid English on some videos.
+    return tracks
+}
+
+/** A fixed colour per chat author, so the same person always shows in the same colour. */
+private val ChatNameColors = listOf(
+    Color(0xFF4EA1FF),
+    Color(0xFF34D399),
+    Color(0xFFFBBF24),
+    Color(0xFFF472B6),
+    Color(0xFFA78BFA),
+    Color(0xFF22D3EE),
+    Color(0xFFFB923C),
+    Color(0xFF84CC16),
+)
+
+private fun chatNameColor(author: String): Color =
+    ChatNameColors[(author.hashCode() and 0x7fffffff) % ChatNameColors.size]
 
 /** Sort chips above the subscribed-channels grid. */
 @Composable
@@ -3054,6 +3406,11 @@ private fun VideoDetailPane(
     onCommentSortChange: (Boolean) -> Unit,
     queueNext: YouTubeVideoItem?,
     onQueueNext: () -> Unit,
+    queuePrevious: YouTubeVideoItem? = null,
+    onQueuePrevious: () -> Unit = {},
+    queueIndex: Int = -1,
+    queueCount: Int = 0,
+    onQueueJump: (Int) -> Unit = {},
     nextCommentsKey: String?,
     commentsLoading: Boolean,
     commentsError: String?,
@@ -3150,6 +3507,8 @@ private fun VideoDetailPane(
     var sponsorSegments by remember(selected.videoId) { mutableStateOf<List<SponsorSegment>>(emptyList()) }
     val activePlayback = qualityPlayback ?: playback
     com.nuvio.app.core.ui.CoverNativeVideo(notificationsMenuOpen)
+    // The Save dialog is drawn above Compose, so the native video must step aside while it's open.
+    com.nuvio.app.core.ui.CoverNativeVideo(saveMenuOpen)
     // One player at a time: a video here stops the Music audio, which stays paused until resumed there.
     DisposableEffect(activePlayback?.videoUrl) {
         MusicShellState.otherVideoActive = activePlayback != null
@@ -3172,6 +3531,7 @@ private fun VideoDetailPane(
     // viewer chose to watch, and the short notice after an automatic skip.
     var sponsorPrompt by remember(selected.videoId) { mutableStateOf<SponsorSegment?>(null) }
     val sponsorDeclined = remember(selected.videoId) { mutableSetOf<Long>() }
+    val sponsorSkipLogs = remember(selected.videoId) { IntArray(1) }
     var sponsorNotice by remember(selected.videoId) { mutableStateOf<String?>(null) }
     LaunchedEffect(sponsorNotice) {
         if (sponsorNotice != null) {
@@ -3183,7 +3543,12 @@ private fun VideoDetailPane(
     LaunchedEffect(selected.videoId, skipSponsors) {
         if (skipSponsors) {
             runCatching { YouTubeEngine.sponsorSegments(selected.videoId) }
-                .onSuccess { sponsorSegments = it }
+                .onSuccess {
+                    OneTubeDebugLog.line("sponsor segments video=${selected.videoId} count=${it.size} " +
+                        it.joinToString { s -> "${s.category}:${s.startMs}-${s.endMs}/${s.action}" })
+                    sponsorSegments = it
+                }
+                .onFailure { OneTubeDebugLog.line("sponsor segments video=${selected.videoId} failed: ${it.javaClass.simpleName}: ${it.message}") }
         } else {
             sponsorSegments = emptyList()
         }
@@ -3260,7 +3625,7 @@ private fun VideoDetailPane(
                 isSelected = selectedSubtitle == null,
             ),
         )
-        activePlayback?.subtitles.orEmpty()
+        oneTubeVisibleSubtitles(activePlayback?.subtitles.orEmpty())
             .groupBy { it.language }
             .forEach { (language, tracks) ->
                 add(
@@ -3273,7 +3638,7 @@ private fun VideoDetailPane(
                 )
             }
     }
-    val subtitleOptions = activePlayback?.subtitles.orEmpty().mapIndexed { index, subtitle ->
+    val subtitleOptions = oneTubeVisibleSubtitles(activePlayback?.subtitles.orEmpty()).mapIndexed { index, subtitle ->
         PlayerControlSubtitleOptionItem(
             id = "yt-$index",
             languageKey = subtitle.language,
@@ -3364,10 +3729,14 @@ private fun VideoDetailPane(
     LaunchedEffect(selectedSubtitle, playerController, activePlayback, YouTubeSettingsStore.translateCaptions) {
         val controller = playerController ?: return@LaunchedEffect
         val subtitle = selectedSubtitle
-        if (subtitle == null) {
-            controller.clearExternalSubtitle()
-        } else {
-            controller.setSubtitleUri(subtitle.withTranslation().url)
+        // Loading a subtitle file can take a while (YouTube throttles it), so it runs off the screen thread;
+        // otherwise the whole window stops responding until the file arrives.
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            if (subtitle == null) {
+                controller.clearExternalSubtitle()
+            } else {
+                controller.setSubtitleUri(subtitle.withTranslation().url)
+            }
         }
     }
 
@@ -3453,7 +3822,11 @@ private fun VideoDetailPane(
                                 } else if (type == "selectQuality") {
                                     val index = value.toInt()
                                     val height = if (index <= 0) null else qualityHeights.getOrNull(index - 1)
-                                    if (index == 0 || height != null) {
+                                    // Only a real change reloads the video: the controls can report the current quality again
+                                    // when the page refreshes, and that reload rebuilt the player mid-load.
+                                    val alreadySelected = (index <= 0 && selectedQualityHeight == null) ||
+                                        (index > 0 && height == selectedQualityHeight)
+                                    if ((index == 0 || height != null) && !alreadySelected) {
                                         selectedQualityHeight = height
                                         changeQuality(height)
                                     }
@@ -3464,7 +3837,7 @@ private fun VideoDetailPane(
                                         selectedSubtitle = null
                                         true
                                     } else {
-                                        activePlayback?.subtitles?.getOrNull(index)?.let { subtitle ->
+                                        oneTubeVisibleSubtitles(activePlayback?.subtitles.orEmpty()).getOrNull(index)?.let { subtitle ->
                                             selectedSubtitle = subtitle
                                             true
                                         } ?: false
@@ -3497,7 +3870,9 @@ private fun VideoDetailPane(
                                         )
                                     }
                                 }
-                                selectedSubtitle?.let { controller.setSubtitleUri(it.url) }
+                                selectedSubtitle?.let { picked ->
+                                    scope.launch(kotlinx.coroutines.Dispatchers.IO) { controller.setSubtitleUri(picked.url) }
+                                }
                             },
                             onSnapshot = { snapshot ->
                                 playbackSpeed = snapshot.playbackSpeed
@@ -3527,8 +3902,16 @@ private fun VideoDetailPane(
                                     }
                                     if (segment != null && segment.endMs - position > 750L) {
                                         if (YouTubeSettingsStore.sponsorAsk) {
-                                            if (segment.startMs !in sponsorDeclined) sponsorPrompt = segment
+                                            if (segment.startMs !in sponsorDeclined && sponsorPrompt?.startMs != segment.startMs) {
+                                                OneTubeDebugLog.line("sponsor ask ${segment.category} at=$position range=${segment.startMs}-${segment.endMs}")
+                                                sponsorPrompt = segment
+                                            }
                                         } else {
+                                            // Cap the log: a skip that never takes effect would otherwise write a line every tick.
+                                            if (sponsorSkipLogs[0] < 5) {
+                                                sponsorSkipLogs[0]++
+                                                OneTubeDebugLog.line("sponsor skip ${segment.category} at=$position seek=${segment.endMs} (#${sponsorSkipLogs[0]})")
+                                            }
                                             playerController?.seekTo(segment.endMs)
                                             if (YouTubeSettingsStore.sponsorNotice) {
                                                 sponsorNotice = "Skipped ${sponsorCategoryLabel(segment.category)}"
@@ -3592,8 +3975,12 @@ private fun VideoDetailPane(
             val viewportHeight = with(density) {
                 LocalWindowInfo.current.containerSize.height.toDp()
             }
+            // A Short is portrait: the player is a 9:16 frame at most of the window's height.
+            val shortsLayout = selected.isShortClip() && !music
             val playerHeight = if (music) {
                 220.dp
+            } else if (shortsLayout) {
+                viewportHeight * 0.82f
             } else {
                 // Scale with the window, but leave room for the play bar and
                 // metadata on very wide/high-resolution screens.
@@ -3601,14 +3988,17 @@ private fun VideoDetailPane(
             }
             Box(
                 Modifier.fillMaxWidth().height(playerHeight)
-                    .background(Color.Black, RoundedCornerShape(10.dp)),
+                    .then(if (shortsLayout) Modifier else Modifier.background(Color.Black, RoundedCornerShape(10.dp))),
                 contentAlignment = Alignment.Center,
             ) {
             val source = activePlayback
             when {
                 resolving -> CircularProgressIndicator()
                 source != null -> key(source.videoUrl, source.audioUrl) {
-                    if (!appFullscreen) playerSurface(Modifier.fillMaxSize(), false)
+                    if (!appFullscreen) playerSurface(
+                        if (shortsLayout) Modifier.width(playerHeight * 9f / 16f).fillMaxHeight().background(Color.Black) else Modifier.fillMaxSize(),
+                        false,
+                    )
                 }
                 playbackError != null -> Text(
                     playbackError,
@@ -3616,6 +4006,29 @@ private fun VideoDetailPane(
                     modifier = Modifier.padding(24.dp),
                 )
                 else -> CircularProgressIndicator()
+            }
+            // Shorts: Back on the left and Forward on the right of the centred frame, moving through the Shorts on screen.
+            if (shortsLayout) {
+                // Round green buttons either side of the frame, as on the Shorts apps.
+                Box(
+                    // The offset moves the button's top-left corner, so it's half the button's width past the frame edge.
+                    Modifier.align(Alignment.Center).offset(x = -(playerHeight * 9f / 16f / 2 + 37.dp))
+                        .size(46.dp).clip(CircleShape)
+                        .background(Color(0xFF3CB043))
+                        .clickable(enabled = queuePrevious != null, onClick = onQueuePrevious),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Previous short", tint = Color.White)
+                }
+                Box(
+                    Modifier.align(Alignment.Center).offset(x = playerHeight * 9f / 16f / 2 + 37.dp)
+                        .size(46.dp).clip(CircleShape)
+                        .background(Color(0xFF3CB043))
+                        .clickable(enabled = queueNext != null, onClick = onQueueNext),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Next short", tint = Color.White)
+                }
             }
             sponsorPrompt?.let { segment ->
                 Row(
@@ -3654,7 +4067,8 @@ private fun VideoDetailPane(
 
         detailError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        // A Short shows only the video itself: no title, channel or details under it.
+        if (!selected.isShortClip()) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
                 DeArrowDesktop.title(selected),
                 style = MaterialTheme.typography.headlineSmall,
@@ -3686,7 +4100,7 @@ private fun VideoDetailPane(
                 ActionPill(
                     icon = Icons.Filled.ThumbUp,
                     label = listOfNotNull("Like", details?.likeCount).joinToString(" "),
-                    active = details?.likeStatus == 1,
+                    active = signedIn && details?.likeStatus == 1,
                     background = Color.Transparent,
                     onClick = onLike,
                 )
@@ -3694,7 +4108,7 @@ private fun VideoDetailPane(
                 ActionPill(
                     icon = Icons.Filled.ThumbDown,
                     label = "Dislike",
-                    active = details?.likeStatus == 2,
+                    active = signedIn && details?.likeStatus == 2,
                     background = Color.Transparent,
                     onClick = onDislike,
                 )
@@ -3796,7 +4210,8 @@ private fun VideoDetailPane(
         val channelName = details?.author ?: selected.author.orEmpty()
         val channelAvatarUrl = details?.authorImageUrl
         val subscriberText = details?.subscriberCount.orEmpty()
-        val channelSubscribed = details?.isSubscribed == true
+        // Subscription and like state belong to a signed-in account: when signed out, the page shows neither.
+        val channelSubscribed = signedIn && details?.isSubscribed == true
         Row(
             Modifier.fillMaxWidth()
                 .clip(RoundedCornerShape(16.dp))
@@ -3974,11 +4389,19 @@ private fun VideoDetailPane(
             HorizontalDivider(color = YouTubeBorder)
             Text("Live chat", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             chatMessages.takeLast(40).forEach { message ->
+                val author = message.authorName.orEmpty()
+                val alpha = YouTubeSettingsStore.liveChatOpacityPercent / 100f
                 Text(
-                    "${message.authorName.orEmpty()}: ${message.message.orEmpty()}",
+                    buildAnnotatedString {
+                        withStyle(SpanStyle(color = chatNameColor(author).copy(alpha = alpha), fontWeight = FontWeight.SemiBold)) {
+                            append(author)
+                        }
+                        withStyle(SpanStyle(color = Color(0xFFD0D0D8).copy(alpha = alpha))) {
+                            append(": ${message.message.orEmpty()}")
+                        }
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     fontSize = YouTubeSettingsStore.liveChatFontSp.sp,
-                    color = Color(0xFFD0D0D8).copy(alpha = YouTubeSettingsStore.liveChatOpacityPercent / 100f),
                 )
             }
         }
@@ -4104,7 +4527,8 @@ private fun VideoDetailPane(
 
         }
 
-        if (!music) {
+        // A Short is just the Short: no autoplay, up-next or queue panel beside it.
+        if (!music && !selected.isShortClip()) {
             WatchSidebar(
                 modifier = Modifier.width(342.dp).fillMaxHeight(),
                 suggestions = details?.suggestions.orEmpty(),
@@ -4663,7 +5087,44 @@ private fun YouTubeSettingsBody(
                             modifier = Modifier.padding(horizontal = 4.dp),
                         )
 
+                        // Caption size and weight are the player's own subtitle style, so they apply to every video.
+                        SettingsSectionLabel("Captions")
+                        val captionStyle = com.nuvio.app.features.player.PlayerSettingsRepository.uiState.collectAsState().value.subtitleStyle
+                        SettingsChoiceRow(
+                            title = "Caption size",
+                            options = listOf("Small", "Medium", "Large"),
+                            selected = when {
+                                captionStyle.fontSizeSp <= 16 -> "Small"
+                                captionStyle.fontSizeSp <= 20 -> "Medium"
+                                else -> "Large"
+                            },
+                            onSelect = { label ->
+                                val size = when (label) {
+                                    "Small" -> 16
+                                    "Large" -> 24
+                                    else -> 18
+                                }
+                                com.nuvio.app.features.player.PlayerSettingsRepository.setSubtitleStyle(captionStyle.copy(fontSizeSp = size))
+                            },
+                        )
+                        SettingsToggle(
+                            title = "Bold captions",
+                            description = "Heavier text for captions in every player.",
+                            checked = captionStyle.bold,
+                            onCheckedChange = {
+                                com.nuvio.app.features.player.PlayerSettingsRepository.setSubtitleStyle(captionStyle.copy(bold = it))
+                            },
+                        )
+
                         SettingsSectionLabel("Layout")
+                        SettingsToggle(
+                            title = "Continue Watching on Home",
+                            description = "Show unfinished videos from your YouTube history on Home.",
+                            checked = YouTubeSettingsStore.showHomeContinueWatching,
+                            onCheckedChange = { enabled ->
+                                com.nuvio.app.features.home.HomeYouTubeContinueWatchingSource.setEnabled(enabled)
+                            },
+                        )
                         SettingsChoiceRow(
                             title = "Posters per row",
                             options = listOf("Auto", "3", "4", "5", "6"),

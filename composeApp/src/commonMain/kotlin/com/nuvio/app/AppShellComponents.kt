@@ -1,5 +1,7 @@
 package com.nuvio.app
 
+import nuvio.composeapp.generated.resources.nuvio_one_wordmark
+import nuvio.composeapp.generated.resources.nuvio_one_logo
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -35,6 +37,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -51,6 +54,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
@@ -73,6 +77,7 @@ import com.nuvio.app.features.cloud.CloudLibraryItem
 import com.nuvio.app.features.home.HomeCatalogSection
 import com.nuvio.app.features.home.HomeScreen
 import com.nuvio.app.features.home.MetaPreview
+import com.nuvio.app.features.home.OneTubeParentMetaType
 import com.nuvio.app.features.library.LibraryItem
 import com.nuvio.app.features.library.LibraryScreen
 import com.nuvio.app.features.library.LibrarySection
@@ -608,6 +613,10 @@ internal fun TabletFloatingTopBar(
 internal fun ContinueWatchingItem.isCloudLibraryContinueWatchingItem(): Boolean =
     parentMetaType.equals(CloudLibraryContentType, ignoreCase = true)
 
+/** A card on Home's OneTube row. Its Remove hides it from that row and nothing else. */
+internal fun ContinueWatchingItem.isOneTubeCard(): Boolean =
+    parentMetaType.equals(OneTubeParentMetaType, ignoreCase = true)
+
 @Composable
 private fun TabletTopPillItem(
     label: String,
@@ -689,12 +698,34 @@ internal fun AppLoadingContent(
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            AppBrandWordmark(
-                contentDescription = stringResource(Res.string.app_brand_name),
-                modifier = Modifier
-                    .fillMaxWidth(0.48f)
-                    .height(44.dp),
-            )
+            val iconState by remember {
+                com.nuvio.app.features.settings.AppIconRepository.ensureLoaded()
+                com.nuvio.app.features.settings.AppIconRepository.state
+            }.collectAsStateWithLifecycle()
+            if (iconState.selected == com.nuvio.app.features.settings.AppIconOption.ORIGINAL) {
+                // Nuvio One lockup: the circular logo beside the "nuvio one" wordmark.
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.foundation.Image(
+                        painter = painterResource(Res.drawable.nuvio_one_logo),
+                        contentDescription = null,
+                        modifier = Modifier.size(64.dp),
+                    )
+                    Spacer(modifier = Modifier.width(16.dp))
+                    androidx.compose.foundation.Image(
+                        painter = painterResource(Res.drawable.nuvio_one_wordmark),
+                        contentDescription = stringResource(Res.string.app_brand_name),
+                        modifier = Modifier.height(48.dp),
+                        contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                    )
+                }
+            } else {
+                AppBrandWordmark(
+                    contentDescription = stringResource(Res.string.app_brand_name),
+                    modifier = Modifier
+                        .fillMaxWidth(0.48f)
+                        .height(44.dp),
+                )
+            }
             Spacer(modifier = Modifier.height(tokens.spacing.sectionGap))
             NuvioLoadingIndicator()
         }
@@ -717,10 +748,20 @@ internal fun AppLaunchOverlay(
     }
 }
 
+internal data class DesktopSidebarExtraItem(
+    val label: String,
+    val icon: ImageVector,
+    val selected: Boolean,
+    val onClick: () -> Unit,
+    /** Full-colour logo drawn instead of the tinted [icon], e.g. OneTube's. */
+    val logo: org.jetbrains.compose.resources.DrawableResource? = null,
+)
+
 @Composable
 internal fun DesktopHoverSidebar(
     selectedTab: AppScreenTab,
     onTabSelected: (AppScreenTab) -> Unit,
+    extraItems: List<DesktopSidebarExtraItem> = emptyList(),
     onProfileSelected: (NuvioProfile) -> Unit,
     onAddProfileRequested: () -> Unit,
     sidebarExpanded: Boolean = false,
@@ -768,7 +809,9 @@ internal fun DesktopHoverSidebar(
             } else {
                 0.dp
             }
-            val navColumnHeight = DesktopSidebarItemHeight * AppScreenTab.entries.size
+            val navColumnHeight = DesktopSidebarItemHeight *
+                (AppScreenTab.entries.size + extraItems.size)
+            val extraSelected = extraItems.any { it.selected }
             val centeredNavTop = ((maxHeight - navColumnHeight) / 2).coerceAtLeast(0.dp)
             val availableNavOffset = (maxHeight - navColumnHeight - centeredNavTop).coerceAtLeast(0.dp)
             val navColumnOffset = (minNavTop - centeredNavTop)
@@ -823,7 +866,7 @@ internal fun DesktopHoverSidebar(
             ) {
                 DesktopSidebarItem(
                     label = stringResource(Res.string.compose_nav_home),
-                    selected = selectedTab == AppScreenTab.Home,
+                    selected = !extraSelected && selectedTab == AppScreenTab.Home,
                     expanded = sidebarExpanded,
                     onClick = { selectTab(AppScreenTab.Home) },
                 ) { color ->
@@ -836,7 +879,7 @@ internal fun DesktopHoverSidebar(
                 }
                 DesktopSidebarItem(
                     label = stringResource(Res.string.compose_nav_search),
-                    selected = selectedTab == AppScreenTab.Search,
+                    selected = !extraSelected && selectedTab == AppScreenTab.Search,
                     expanded = sidebarExpanded,
                     onClick = { selectTab(AppScreenTab.Search) },
                 ) { color ->
@@ -849,7 +892,7 @@ internal fun DesktopHoverSidebar(
                 }
                 DesktopSidebarItem(
                     label = stringResource(Res.string.compose_nav_library),
-                    selected = selectedTab == AppScreenTab.Library,
+                    selected = !extraSelected && selectedTab == AppScreenTab.Library,
                     expanded = sidebarExpanded,
                     onClick = { selectTab(AppScreenTab.Library) },
                 ) { color ->
@@ -860,9 +903,36 @@ internal fun DesktopHoverSidebar(
                         tint = color,
                     )
                 }
+                extraItems.forEach { extra ->
+                    DesktopSidebarItem(
+                        label = extra.label,
+                        selected = extra.selected,
+                        expanded = sidebarExpanded,
+                        onClick = {
+                            onProfileStackVisibleChange(false)
+                            extra.onClick()
+                        },
+                    ) { color ->
+                        val logo = extra.logo
+                        if (logo != null) {
+                            androidx.compose.foundation.Image(
+                                painter = painterResource(logo),
+                                contentDescription = extra.label,
+                                modifier = Modifier.size(DesktopSidebarIconSize + 4.dp),
+                            )
+                        } else {
+                            Icon(
+                                imageVector = extra.icon,
+                                contentDescription = extra.label,
+                                modifier = Modifier.size(DesktopSidebarIconSize),
+                                tint = color,
+                            )
+                        }
+                    }
+                }
                 DesktopSidebarItem(
                     label = stringResource(Res.string.compose_settings_page_root),
-                    selected = selectedTab == AppScreenTab.Settings,
+                    selected = !extraSelected && selectedTab == AppScreenTab.Settings,
                     expanded = sidebarExpanded,
                     onClick = { selectTab(AppScreenTab.Settings) },
                 ) { color ->

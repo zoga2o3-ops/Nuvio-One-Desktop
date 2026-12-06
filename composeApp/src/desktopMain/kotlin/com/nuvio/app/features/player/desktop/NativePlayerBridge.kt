@@ -58,6 +58,7 @@ internal object NativePlayerBridge {
         controlsPageUrl: String,
         decoderPriority: Int,
         nvidiaRtxSuperResolutionEnabled: Boolean,
+        nvidiaRtxHdrEnabled: Boolean,
         eventSink: NativePlayerEventSink,
     ): Long
 
@@ -70,6 +71,7 @@ internal object NativePlayerBridge {
     external fun beginWindowDrag(handle: Long)
     external fun setWindowResizable(windowHwnd: Long, enabled: Boolean)
     external fun setWindowAspectRatio(windowHwnd: Long, ratio: Float)
+    external fun setWindowsGlslShaders(handle: Long, shaders: Array<String>): Boolean
     external fun layoutNativeSubviews(handle: Long)
     private external fun reparentSurfaceNative(handle: Long, hostViewPtr: Long)
 
@@ -82,6 +84,7 @@ internal object NativePlayerBridge {
     external fun adjustVolume(handle: Long, delta: Float)
     external fun setVolume(handle: Long, level: Float)
     external fun volume(handle: Long): Float
+    external fun setAudioFilter(handle: Long, filter: String)
     external fun setResizeMode(handle: Long, mode: Int)
     external fun durationMs(handle: Long): Long
     external fun positionMs(handle: Long): Long
@@ -93,7 +96,11 @@ internal object NativePlayerBridge {
     external fun audioTracksJson(handle: Long): String
     external fun subtitleTracksJson(handle: Long): String
     external fun stringProperty(handle: Long, name: String): String
+    external fun setStringProperty(handle: Long, name: String, value: String)
     external fun selectAudioTrack(handle: Long, trackId: Int)
+    external fun setAudioFile(handle: Long, url: String)
+    external fun swapSource(handle: Long, url: String, audioUrl: String, startMs: Long, playWhenReady: Boolean)
+    external fun addAudioTrack(handle: Long, url: String, title: String, language: String, select: Boolean)
     external fun setAudioLanguages(handle: Long, languages: String)
     external fun selectSubtitleTrack(handle: Long, trackId: Int)
     external fun addSubtitleUrl(handle: Long, url: String)
@@ -139,6 +146,23 @@ internal object NativePlayerBridge {
     )
     external fun warmupWebView2(controlsPageUrl: String): Boolean
     external fun shutdownWebView2Warmup()
+
+    /**
+     * Hidden WebView2 session used by the SmartTube engine for BotGuard poTokens.
+     */
+    external fun createPoTokenWebView(): Long
+    external fun executePoTokenScript(handle: Long, script: String): String?
+    external fun takePoTokenMessage(handle: Long, timeoutMs: Int): String?
+    external fun destroyPoTokenWebView(handle: Long)
+
+    /**
+     * Visible WebView2 sign-in window used to copy Spotify's HttpOnly sp_dc
+     * session cookie into [com.nuvio.app.features.youtube.MusicSpotifySession].
+     */
+    external fun createSpotifyLoginWebView(): Long
+    external fun awaitSpotifyCookie(handle: Long, previous: String, timeoutMs: Int): String?
+    external fun destroySpotifyLoginWebView(handle: Long)
+
     external fun setWindowsDisplaySleepInhibited(inhibited: Boolean): Boolean
 
     val controlsPageUrl: String by lazy {

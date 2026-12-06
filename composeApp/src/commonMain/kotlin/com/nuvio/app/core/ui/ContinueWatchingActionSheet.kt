@@ -45,6 +45,11 @@ fun NuvioContinueWatchingActionSheet(
     item: ContinueWatchingItem?,
     showManualPlayOption: Boolean,
     showDetailsOption: Boolean = true,
+    /**
+     * Offer only Remove. Used by cards whose other actions do not apply, such as a OneTube video,
+     * which has no details page, stream list or watched state to act on.
+     */
+    removeOnly: Boolean = false,
     onDismiss: () -> Unit,
     onOpenDetails: () -> Unit,
     onStartFromBeginning: (() -> Unit)? = null,
@@ -79,28 +84,28 @@ fun NuvioContinueWatchingActionSheet(
         ) {
             ContinueWatchingSheetHeader(item = item)
             NuvioBottomSheetDivider()
-            if (showDetailsOption) {
+            if (showDetailsOption && !removeOnly) {
                 NuvioBottomSheetActionRow(
                     icon = Icons.Default.Info,
                     title = stringResource(Res.string.cw_action_go_to_details),
                     onClick = { dismissAfter(onOpenDetails) },
                 )
             }
-            if (showManualPlayOption && onPlayManually != null) {
+            if (showManualPlayOption && onPlayManually != null && !removeOnly) {
                 NuvioBottomSheetActionRow(
                     icon = Icons.Default.PlayArrow,
                     title = stringResource(Res.string.play_manually),
                     onClick = { dismissAfter(onPlayManually) },
                 )
             }
-            if (!item.isNextUp && onStartFromBeginning != null) {
+            if (!removeOnly && !item.isNextUp && onStartFromBeginning != null) {
                 NuvioBottomSheetActionRow(
                     icon = Icons.Default.Replay,
                     title = stringResource(Res.string.cw_action_start_from_beginning),
                     onClick = { dismissAfter(onStartFromBeginning) },
                 )
             }
-            if (onMarkWatched != null) {
+            if (onMarkWatched != null && !removeOnly) {
                 NuvioBottomSheetActionRow(
                     icon = Icons.Default.CheckCircle,
                     title = stringResource(Res.string.hero_mark_watched),

@@ -41,8 +41,9 @@ internal object YouTubeStreamProxy {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Upstream>) = size > MaxStreams
     }
     private val http = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        // A stalled connection is retried after 8 seconds, not 30, so the first seconds of a video don't wait on one.
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 

@@ -198,13 +198,6 @@ fun TrailerPlayerPopup(
                     }
                 }
 
-                IconButton(onClick = toggleFullscreen) {
-                    Icon(
-                        imageVector = Icons.Rounded.Fullscreen,
-                        contentDescription = stringResource(Res.string.trailer_enter_fullscreen),
-                        tint = MaterialTheme.colorScheme.onSurface,
-                    )
-                }
                 IconButton(onClick = dismissSheet) {
                     Icon(
                         imageVector = Icons.Rounded.Close,

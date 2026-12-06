@@ -23,6 +23,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import com.nuvio.app.features.cast.CastFormats
+import com.nuvio.app.features.cast.CastMedia
+import com.nuvio.app.features.cast.CastPickerDialog
+import com.nuvio.app.features.cast.CastSession
+import com.nuvio.app.features.cast.CastingPanel
 import androidx.compose.ui.awt.SwingPanel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,6 +82,7 @@ actual fun PlatformPlayerSurface(
     ) {
         NativePlayerSurface(
             sourceUrl = sourceUrl,
+            sourceAudioUrl = sourceAudioUrl,
             sourceAvailable = sourceAvailable,
             sourceHeaders = sourceHeaders,
             externalSubtitles = externalSubtitles,
@@ -109,6 +116,7 @@ actual fun PlatformPlayerSurface(
 @Composable
 private fun NativePlayerSurface(
     sourceUrl: String,
+    sourceAudioUrl: String?,
     sourceAvailable: Boolean,
     sourceHeaders: Map<String, String>,
     externalSubtitles: List<com.nuvio.app.features.streams.StreamSubtitle>,
@@ -164,17 +172,31 @@ private fun NativePlayerSurface(
         // setSubtitleUri replaces the external subtitles, so the retimed copy takes the original's place.
         autoSyncCoordinator.wrap(controller) { _, path -> controller.setSubtitleUri(path) }
     }
+    // Casting (Chromecast / smart TV): a web address the TV can be given. Not for video and audio
+    // sent as two streams (OneTube), which a TV's player can't combine.
+    val castable = sourceAudioUrl == null &&
+        (sourceUrl.startsWith("http://", ignoreCase = true) || sourceUrl.startsWith("https://", ignoreCase = true))
     val controlsState = playerControlsState.withAutoSyncMessage(autoSyncPlatform.message)
+        .let { if (castable && !it.hideControls) it.copy(castLabel = "Cast") else it }
+    val castOwner = remember { Any() }
+    val castState by CastSession.state.collectAsState()
+    val castingHere = castState?.owner === castOwner
+    var showCastPicker by remember { mutableStateOf(false) }
+    DisposableEffect(castOwner) {
+        onDispose { CastSession.release(castOwner) }
+    }
     val latestControlsState = rememberUpdatedState(controlsState)
     val latestOnPlayerControlsAction = rememberUpdatedState(onPlayerControlsAction)
     val latestOnPlayerControlsEvent = rememberUpdatedState(onPlayerControlsEvent)
     val latestOnPlayerControlsScrubChange = rememberUpdatedState(onPlayerControlsScrubChange)
     val latestOnPlayerControlsScrubFinished = rememberUpdatedState(onPlayerControlsScrubFinished)
     val latestOnInitialPositionHandled = rememberUpdatedState(onInitialPositionHandled)
+    val latestOnSnapshot = rememberUpdatedState(onSnapshot)
     val latestOnError = rememberUpdatedState(onError)
     val playerSettings by PlayerSettingsRepository.uiState.collectAsState()
     val decoderPriority = playerSettings.decoderPriority
     val nvidiaRtxSuperResolutionEnabled = playerSettings.nvidiaRtxSuperResolutionEnabled
+    val nvidiaRtxHdrEnabled = playerSettings.nvidiaRtxHdrEnabled
 
     SideEffect {
         onControllerReady(readyController)
@@ -196,24 +218,49 @@ private fun NativePlayerSurface(
             hostFirstFullSizePaintComplete.value = true
         }
         onDispose {
-            DesktopPlayerPictureInPicture.release()
+            DesktopPlayerPictureInPicture.pageLeft()
             host.onDisplayableChanged = null
             host.onFirstPaint = null
             host.onFirstFullSizePaint = null
         }
     }
 
+    // Switching audio night mode re-applies the filter chain to the playing video.
+    LaunchedEffect(controller, com.nuvio.app.features.player.desktop.AudioNightMode.enabled) {
+        controller.refreshAudioFilters()
+    }
+
+    // The anime upscaler follows its settings and whether this title is anime.
+    LaunchedEffect(
+        controller,
+        playerControlsState.isAnimeContent,
+        com.nuvio.app.features.player.desktop.AnimeUpscalerSettings.scope,
+        com.nuvio.app.features.player.desktop.AnimeUpscalerSettings.mode,
+    ) {
+        controller.applyAnimeUpscaler(playerControlsState.isAnimeContent)
+    }
+
     LaunchedEffect(controller) {
         controller.setControlCallbacks(
             onAction = { action -> latestOnPlayerControlsAction.value(action) },
-            onEvent = { type, value -> latestOnPlayerControlsEvent.value(type, value) },
+            onEvent = { type, value ->
+                if (type == "cast") {
+                    showCastPicker = true
+                    true
+                } else {
+                    latestOnPlayerControlsEvent.value(type, value)
+                }
+            },
             onScrubChange = { positionMs -> latestOnPlayerControlsScrubChange.value(positionMs) },
             onScrubFinished = { positionMs -> latestOnPlayerControlsScrubFinished.value(positionMs) },
         )
     }
 
     DisposableEffect(controller, sourceAvailable, sourceUrl, playbackHeaders) {
-        onDispose { controller.dispose() }
+        onDispose {
+            // The floating window keeps this player running after the page is left.
+            if (!DesktopPlayerPictureInPicture.keepsController()) controller.dispose()
+        }
     }
 
     // The controls overlay owns the player shortcuts. After alt-tab, desktop
@@ -236,6 +283,7 @@ private fun NativePlayerSurface(
         playbackHeaders,
         decoderPriority,
         nvidiaRtxSuperResolutionEnabled,
+        nvidiaRtxHdrEnabled,
         hostFirstFullSizePaintComplete.value,
         initialPositionMs,
         initialPositionRequestKey,
@@ -247,10 +295,12 @@ private fun NativePlayerSurface(
         controller.attach(
             sourceUrl = sourceUrl,
             sourceHeaders = playbackHeaders,
+            sourceAudioUrl = sourceAudioUrl,
             playWhenReady = playWhenReady,
             initialPositionMs = initialPositionMs,
             decoderPriority = decoderPriority,
             nvidiaRtxSuperResolutionEnabled = nvidiaRtxSuperResolutionEnabled,
+            nvidiaRtxHdrEnabled = nvidiaRtxHdrEnabled,
             onError = { message -> latestOnError.value(message) },
         )
         initialPositionRequestKey?.let { key ->
@@ -298,13 +348,20 @@ private fun NativePlayerSurface(
 
     LaunchedEffect(controller) {
         while (true) {
-            if (!controller.isReleasing) onSnapshot(controller.snapshot())
+            if (!controller.isReleasing) {
+                // The status read can wait on the native player while it loads a video; doing it off the window
+                // thread keeps the buttons responsive during that wait.
+                val snapshot = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { controller.snapshot() }
+                latestOnSnapshot.value(snapshot)
+            }
             delay(250L)
         }
     }
 
     val pipChanges by DesktopPlayerPictureInPicture.changes.collectAsState()
     val isInPip = pipChanges >= 0 && DesktopPlayerPictureInPicture.isEnabled
+    // A menu or dialog over the video: the native video would hide it, so step aside (sound keeps playing).
+    val covered = com.nuvio.app.core.ui.NativeVideoCover.active
 
     Box(
         modifier = modifier
@@ -317,7 +374,7 @@ private fun NativePlayerSurface(
         CompositionLocalProvider(LocalDensity provides platformDensity) {
             SwingPanel(
                 factory = { host },
-                modifier = if (isInPip) {
+                modifier = if (isInPip || covered || castingHere) {
                     Modifier
                         .align(Alignment.BottomEnd)
                         .requiredSize(1.dp)
@@ -332,33 +389,41 @@ private fun NativePlayerSurface(
             )
         }
 
-        // Placeholder overlay shown when video has moved to PiP window
-        if (isInPip) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                    modifier = Modifier.padding(24.dp),
-                ) {
-                    Text(
-                        text = playerControlsState.pipPlaceholderTitle,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color.White,
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Button(
-                        onClick = { DesktopPlayerPictureInPicture.clear() },
-                    ) {
-                        Text(playerControlsState.pipRestoreLabel)
-                    }
-                }
+        if (castingHere) {
+            castState?.let { state ->
+                CastingPanel(
+                    state = state,
+                    onStop = {
+                        // Carry on here from where the TV got to.
+                        val position = CastSession.stop()
+                        controller.seekTo(position)
+                        controller.play()
+                    },
+                )
             }
         }
+        if (showCastPicker) {
+            CastPickerDialog(
+                onDismiss = { showCastPicker = false },
+                onPick = { device ->
+                    showCastPicker = false
+                    val startMs = runCatching { controller.snapshot().positionMs }.getOrDefault(0L)
+                    controller.pause()
+                    CastSession.start(
+                        device = device,
+                        media = CastMedia(
+                            url = sourceUrl,
+                            headers = sourceHeaders,
+                            title = playerControlsState.title.ifBlank { "Nuvio" },
+                            contentType = CastFormats.contentTypeOf(sourceUrl),
+                        ),
+                        startMs = startMs,
+                        owner = castOwner,
+                    )
+                },
+            )
+        }
+
     }
 }
 

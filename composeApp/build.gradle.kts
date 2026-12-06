@@ -64,7 +64,28 @@ abstract class GenerateRuntimeConfigsTask : DefaultTask() {
     abstract val sentryEnvironment: Property<String>
 
     @get:Input
+    abstract val debugReportDiscordWebhook: Property<String>
+
+    @get:Input
     abstract val tmdbApiKey: Property<String>
+
+    @get:Input
+    abstract val lastFmApiKey: Property<String>
+
+    @get:Input
+    abstract val lastFmSecret: Property<String>
+
+    @get:Input
+    abstract val driveClientId: Property<String>
+
+    @get:Input
+    abstract val driveClientSecret: Property<String>
+
+    @get:Input
+    abstract val liveTvDriveClientId: Property<String>
+
+    @get:Input
+    abstract val liveTvDriveClientSecret: Property<String>
 
     @TaskAction
     fun generate() {
@@ -97,6 +118,19 @@ abstract class GenerateRuntimeConfigsTask : DefaultTask() {
                 |    const val DSN = "${sentryDsn.get()}"
                 |    const val DESKTOP_DSN = "${sentryDesktopDsn.get()}"
                 |    const val ENVIRONMENT = "${sentryEnvironment.get()}"
+                |}
+                """.trimMargin()
+            )
+            val debugReportWebhook = debugReportDiscordWebhook.get()
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+            resolve("DebugReportConfig.kt").writeText(
+                """
+                |package com.nuvio.app.core.diagnostics
+                |
+                |object DebugReportConfig {
+                |    /** The same support webhook the TV and mobile apps use; blank disables upload. */
+                |    const val DISCORD_WEBHOOK = "$debugReportWebhook"
                 |}
                 """.trimMargin()
             )
@@ -178,7 +212,7 @@ abstract class GenerateRuntimeConfigsTask : DefaultTask() {
                 |package com.nuvio.app.features.player.skip
                 |
                 |object IntroDbConfig {
-                |    const val URL = "${props.getProperty("INTRODB_API_URL", "")}" 
+                |    const val URL = "${props.getProperty("INTRODB_API_URL", "https://api.introdb.app/")}"
                 |}
                 """.trimMargin()
             )
@@ -206,6 +240,46 @@ abstract class GenerateRuntimeConfigsTask : DefaultTask() {
                 |
                 |object PremiumizeConfig {
                 |    const val CLIENT_ID = "${props.getProperty("PREMIUMIZE_CLIENT_ID", "")}"
+                |}
+                """.trimMargin()
+            )
+        }
+
+        outDir.resolve("com/nuvio/app/features/youtube").apply {
+            mkdirs()
+            resolve("LastFmBuildConfig.kt").writeText(
+                """
+                |package com.nuvio.app.features.youtube
+                |
+                |internal object LastFmBuildConfig {
+                |    const val API_KEY = "${lastFmApiKey.get()}"
+                |    const val SECRET = "${lastFmSecret.get()}"
+                |}
+                """.trimMargin()
+            )
+            resolve("MusicDriveConfig.kt").writeText(
+                """
+                |package com.nuvio.app.features.youtube
+                |
+                |internal object MusicDriveConfig {
+                |    const val CLIENT_ID = "${driveClientId.get()}"
+                |    const val CLIENT_SECRET = "${driveClientSecret.get()}"
+                |}
+                """.trimMargin()
+            )
+        }
+
+        outDir.resolve("com/nuvio/app/features/iptv/sync").apply {
+            mkdirs()
+            // The TV app's Google project: Drive's app folder is private to a project,
+            // so Live TV sync has to use the same one to see the TVs' backup.
+            resolve("LiveTvDriveConfig.kt").writeText(
+                """
+                |package com.nuvio.app.features.iptv.sync
+                |
+                |internal object LiveTvDriveConfig {
+                |    const val CLIENT_ID = "${liveTvDriveClientId.get()}"
+                |    const val CLIENT_SECRET = "${liveTvDriveClientSecret.get()}"
                 |}
                 """.trimMargin()
             )
@@ -478,7 +552,7 @@ val desktopReleaseVersionCode = (
     ?.toIntOrNull()
     ?: 1
 val desktopReleasePackageVersion = jpackageCompatibleVersion(desktopReleaseVersionName)
-val windowsMsiUpgradeUuid = "395990ee-9b8a-3548-922c-e7a23a495b8d"
+val windowsMsiUpgradeUuid = "7f365d54-4c27-4bb7-90b5-7def2de9f386"
 val iosDistribution = (
     providers.gradleProperty("nuvio.ios.distribution").orNull
         ?: System.getenv("NUVIO_IOS_DISTRIBUTION")
@@ -568,6 +642,12 @@ val generateRuntimeConfigs = tasks.register<GenerateRuntimeConfigsTask>("generat
     sentryDsn.set(runtimeConfigValue("SENTRY_DSN"))
     sentryDesktopDsn.set(runtimeConfigValue("SENTRY_DESKTOP_DSN"))
     tmdbApiKey.set(runtimeConfigValue("TMDB_API_KEY"))
+    lastFmApiKey.set(runtimeConfigValue("LASTFM_API_KEY"))
+    lastFmSecret.set(runtimeConfigValue("LASTFM_SECRET"))
+    driveClientId.set(runtimeConfigValue("GOOGLE_DRIVE_CLIENT_ID"))
+    driveClientSecret.set(runtimeConfigValue("GOOGLE_DRIVE_CLIENT_SECRET"))
+    liveTvDriveClientId.set(runtimeConfigValue("LIVETV_DRIVE_CLIENT_ID"))
+    liveTvDriveClientSecret.set(runtimeConfigValue("LIVETV_DRIVE_CLIENT_SECRET"))
     sentryEnvironment.set(
         when {
             requestedGradleTasks.any { "benchmark" in it } -> "benchmark"
@@ -575,6 +655,7 @@ val generateRuntimeConfigs = tasks.register<GenerateRuntimeConfigsTask>("generat
             else -> "production"
         }
     )
+    debugReportDiscordWebhook.set(runtimeConfigValue("DEBUG_REPORT_DISCORD_WEBHOOK"))
 }
 
 val isMacHost = System.getProperty("os.name").contains("mac", ignoreCase = true)
@@ -889,7 +970,6 @@ val buildWindowsPlayerBridge = tasks.register<Exec>("buildWindowsPlayerBridge") 
     outputs.file(windowsPlayerBridgeOutput)
     outputs.file(windowsPlayerBridgeImportLib)
     outputs.file(windowsPlayerBridgePdb)
-    onlyIf { !windowsPlayerBridgeOutput.get().asFile.exists() }
     commandLine(windowsPlayerBridgeCommand)
 }
 
@@ -1182,12 +1262,19 @@ kotlin {
                 }
                 implementation(libs.kotlinx.coroutines.swing)
                 implementation(libs.ktor.client.cio)
+                implementation(libs.ktor.client.okhttp)
                 implementation("com.squareup.okhttp3:okhttp:4.12.0")
+                // Reading the Live TV recordings other Nuvio apps save on an SMB share.
+                implementation("eu.agno3.jcifs:jcifs-ng:2.1.10")
+                // HTML parsing for the Genius lyrics fallback (BitChord's Genius.kt).
+                implementation("org.jsoup:jsoup:1.18.3")
                 implementation(libs.quickjs.kt)
                 implementation(libs.ksoup)
                 implementation(libs.sentry.jvm)
                 implementation(libs.jna)
+                implementation("com.google.zxing:core:3.5.3")
                 implementation(files("libs/nuvio-engine-jvm-0.1.6.jar"))
+                implementation(project(":engine-jvm"))
             }
         }
         val androidHostTest by getting {
@@ -1280,9 +1367,9 @@ compose.desktop {
 
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb, TargetFormat.Rpm, TargetFormat.AppImage)
-            packageName = "Nuvio"
+            packageName = "Nuvio One"
             packageVersion = desktopReleasePackageVersion
-            vendor = "Nuvio Media"
+            vendor = "Nuvio One"
             if (isMacHost) {
                 appResourcesRootDir.set(macosPlayerAppResourcesRoot)
             }
@@ -1332,17 +1419,17 @@ compose.desktop {
                 }
             }
             windows {
-                iconFile.set(project.file("src/desktopMain/resources/icons/nuvio-app-icon-transparent.ico"))
+                iconFile.set(project.file("src/desktopMain/resources/icons/nuvio-one-icon.ico"))
                 upgradeUuid = windowsMsiUpgradeUuid
                 shortcut = true
                 menu = true
-                menuGroup = "Nuvio"
+                menuGroup = "Nuvio One"
             }
             linux {
-                iconFile.set(project.file("src/desktopMain/resources/icons/nuvio-app-icon-transparent.png"))
+                iconFile.set(project.file("src/desktopMain/resources/icons/nuvio-one-icon.png"))
                 debMaintainer = "contact@nuvio.tv"
                 shortcut = true
-                menuGroup = "Nuvio"
+                menuGroup = "Nuvio One"
                 appCategory = "AudioVideo"
             }
         }
@@ -1357,6 +1444,9 @@ tasks.withType<AbstractJPackageTask>()
     .matching { it.name.endsWith("Msi") || it.name.endsWith("Exe") }
     .configureEach {
         freeArgs.add("--win-shortcut-prompt")
+        // Our main.wxs (jpackage's, minus its broken FindRelatedProductsEx step) so a new MSI
+        // replaces the installed version instead of installing beside it.
+        freeArgs.addAll("--resource-dir", project.file("packaging/windows").absolutePath)
     }
 
 fun renameMacosDmgOutput(release: Boolean) {
@@ -1401,9 +1491,13 @@ fun publishWindowsMsiOutput(release: Boolean) {
 
     val distributionName = if (release) "main-release" else "main"
     val outputDir = layout.buildDirectory.dir("compose/binaries/$distributionName/msi").get().asFile
-    val finalMsi = outputDir.resolve("Nuvio-Windows-$windowsPlayerBridgeArch-$desktopReleaseVersionName.msi")
+    val finalMsi = outputDir.resolve("NuvioOne-Windows-$windowsPlayerBridgeArch-$desktopReleaseVersionName.msi")
     val defaultMsi = outputDir.resolve("Nuvio-$desktopReleasePackageVersion.msi")
+    // jpackage names the MSI after the package ("Nuvio One-<version>.msi"), which the old
+    // name check missed, failing the task although the MSI had been written.
     val sourceMsi = defaultMsi.takeIf { it.exists() }
+        ?: outputDir.listFiles { f -> f.isFile && f.name.endsWith("-$desktopReleasePackageVersion.msi") && f != finalMsi }
+            ?.maxByOrNull { it.lastModified() }
         ?: finalMsi.takeIf { it.exists() }
         ?: error("Expected Windows MSI output in ${outputDir.absolutePath}")
 
@@ -1701,3 +1795,5 @@ configurations.all {
     exclude(group = "androidx.media3", module = "media3-datasource-okhttp")
     exclude(group = "androidx.media3", module = "media3-extractor")
 }
+
+

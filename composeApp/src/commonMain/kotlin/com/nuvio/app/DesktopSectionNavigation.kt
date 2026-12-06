@@ -1,0 +1,39 @@
+package com.nuvio.app
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
+import com.nuvio.app.features.home.HomeYouTubeContinueWatchingItem
+
+/** Desktop-only sections that live outside the phone/tablet tab bar. */
+internal enum class DesktopSection {
+    LIVE_TV,
+    SPORTS,
+    YOUTUBE,
+    MUSIC,
+    CALENDAR,
+}
+
+/**
+ * The sections offered in the sidebar.
+ *
+ * [DesktopSection.CALENDAR] is deliberately absent: its screen and data layer are in the tree, but
+ * its layout is still being matched to the TV app, so it is not shipped yet. Adding it here is all
+ * that is needed to expose it again.
+ */
+internal val DesktopShippedSections: Set<DesktopSection> = setOf(
+    DesktopSection.LIVE_TV,
+    DesktopSection.SPORTS,
+    DesktopSection.YOUTUBE,
+    DesktopSection.MUSIC,
+)
+
+internal class DesktopSectionNavigation(
+    val active: DesktopSection?,
+    val open: (DesktopSection) -> Unit,
+    val close: () -> Unit,
+    val content: @Composable (DesktopSection) -> Unit,
+    val openYouTubeVideo: (HomeYouTubeContinueWatchingItem) -> Unit,
+    val playLiveTvFavorite: (String) -> Unit,
+)
+
+internal val LocalDesktopSectionNavigation = compositionLocalOf<DesktopSectionNavigation?> { null }

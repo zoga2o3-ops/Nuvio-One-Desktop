@@ -51,17 +51,27 @@ internal typealias NativePlayerCreate = (
     String,
     Int,
     Boolean,
+    Boolean,
     NativePlayerEventSink,
 ) -> Long
 
+internal data class NativeAudioTrack(
+    val url: String,
+    val title: String,
+    val language: String,
+    val isSelected: Boolean = false,
+)
+
 internal class NativePlayerController(
     private val host: NativePlayerHost,
-    private val nativeCreate: NativePlayerCreate = { hostViewPtr, source, headers, playWhenReady, positionMs, controlsUrl, decoder, rtx, sink ->
+    private val nativeCreate: NativePlayerCreate = { hostViewPtr, source, headers, playWhenReady, positionMs, controlsUrl, decoder, rtx, rtxHdr, sink ->
         NativePlayerBridge.ensureLoaded()
-        NativePlayerBridge.create(hostViewPtr, source, headers, playWhenReady, positionMs, controlsUrl, decoder, rtx, sink)
+        NativePlayerBridge.create(hostViewPtr, source, headers, playWhenReady, positionMs, controlsUrl, decoder, rtx, rtxHdr, sink)
     },
     private val nativeDispose: (Long) -> Unit = NativePlayerBridge::dispose,
     private val nativeSeekTo: (Long, Long) -> Unit = NativePlayerBridge::seekTo,
+    private val nativeSetAudioFile: (Long, String) -> Unit = NativePlayerBridge::setAudioFile,
+    private val nativeAddAudioTrack: (Long, String, String, String, Boolean) -> Unit = NativePlayerBridge::addAudioTrack,
     private val isHostDisplayable: () -> Boolean = { host.isDisplayable },
     private val resolveHostView: () -> Long = { AwtNativeViewResolver.resolveNativeViewPointer(host) },
     private val createWaitTimeoutMs: Long = 5_000L,
@@ -94,6 +104,8 @@ internal class NativePlayerController(
 
     @Volatile
     private var handle: Long = 0L
+    private var upscalerIsAnime = false
+    private var appliedUpscalerKey: String? = null
 
     /** Native teardown of the previous player, if one is still running. */
     @Volatile
@@ -101,6 +113,11 @@ internal class NativePlayerController(
 
     @Volatile
     private var pendingSource: PendingSource? = null
+    // Control updates (chapters, track lists, labels) reach the native player on their own thread, one at a time in
+    // order, so a busy player can't freeze the window while it's sent.
+    private val controlsExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "nuvio-player-controls").apply { isDaemon = true }
+    }
     @Volatile
     private var releaseRequested: Boolean = false
     val isReleasing: Boolean
@@ -118,7 +135,12 @@ internal class NativePlayerController(
     private var pendingSubtitleDelayMs: Int? = null
     private var pendingSubtitleStyle: SubtitleStyleState? = null
     private var pendingUseLibass: Boolean = false
+    @Volatile
+    private var audioFilter: String? = null
+    private var audioFilterItems: List<String> = emptyList()
+    private val pendingAdditionalAudioTracks = mutableListOf<NativeAudioTrack>()
     private var lastSentControlsStructureKey: NativeControlsStructureKey? = null
+    private var storyboardJson: String? = null
     private var onAction: (PlayerControlsAction) -> Boolean = { false }
     private var onEvent: (String, Double) -> Boolean = { _, _ -> false }
     private var onScrubChange: (Long) -> Boolean = { false }
@@ -132,19 +154,23 @@ internal class NativePlayerController(
     fun attach(
         sourceUrl: String,
         sourceHeaders: Map<String, String>,
+        sourceAudioUrl: String? = null,
         playWhenReady: Boolean,
         initialPositionMs: Long,
         decoderPriority: Int,
         nvidiaRtxSuperResolutionEnabled: Boolean,
+        nvidiaRtxHdrEnabled: Boolean = false,
         onError: (String?) -> Unit,
     ) {
         val pending = PendingSource(
             sourceUrl = sourceUrl,
+            sourceAudioUrl = sourceAudioUrl,
             headerLines = sourceHeaders.toHeaderLines(),
             playWhenReady = playWhenReady,
             initialPositionMs = initialPositionMs.coerceAtLeast(0L),
             decoderPriority = decoderPriority,
             nvidiaRtxSuperResolutionEnabled = nvidiaRtxSuperResolutionEnabled,
+            nvidiaRtxHdrEnabled = nvidiaRtxHdrEnabled,
             onError = onError,
         )
         var terminalFailure: String? = null
@@ -319,12 +345,32 @@ internal class NativePlayerController(
                         NativePlayerBridge.controlsPageUrl,
                         pending.decoderPriority,
                         pending.nvidiaRtxSuperResolutionEnabled,
+                        pending.nvidiaRtxHdrEnabled,
                         eventSink,
-                    ).also { if (it == 0L) error("Native player did not return a handle.") }
+                    ).also { created ->
+                        if (created == 0L) error("Native player did not return a handle.")
+                        pending.sourceAudioUrl
+                            ?.takeIf { it.isNotBlank() && it != resolvedSource }
+                            ?.let { audioUrl ->
+                                runCatching { nativeSetAudioFile(created, audioUrl) }
+                                    .onFailure { error ->
+                                        log.w(error) { "audio-file attach failed" }
+                                    }
+                            }
+                        additionalAudioTracksSnapshot().forEach { track ->
+                            runCatching {
+                                nativeAddAudioTrack(created, track.url, track.title, track.language, track.isSelected)
+                            }.onFailure { error ->
+                                log.w(error) { "extra audio track attach failed" }
+                            }
+                        }
+                        markAdditionalAudioTracksAttached(created)
+                    }
                 }.onSuccess { created ->
                     val accepted = synchronized(lifecycleLock) {
                         if (!releaseRequested && terminalReleaseFailure == null && pendingSource === pending) {
                             handle = created
+                            applyAnimeUpscalerIfReady()
                             true
                         } else {
                             false
@@ -354,6 +400,7 @@ internal class NativePlayerController(
                                 "initialPositionMs=${pending.initialPositionMs}"
                         }
                         applyRememberedVolume()
+                        applyRememberedAudioFilter()
                         updateControls(controlsState)
                         setResizeMode(rememberedResizeMode)
                         if (currentNowPlayingTitle.isNotEmpty() || currentArtworkUrl.isNotEmpty()) {
@@ -429,7 +476,37 @@ internal class NativePlayerController(
         return { window.removeWindowFocusListener(listener) }
     }
 
+    private var keepPlayingWhileBuffering = false
+
+    /**
+     * Keeps playing while the picture refills its buffer (for example after a seek), instead of pausing both
+     * the picture and the audio. Music videos use this: the sound must not drop out.
+     */
+    fun setKeepPlayingWhileBuffering(enabled: Boolean) {
+        if (keepPlayingWhileBuffering == enabled) return
+        val current = handle.takeIf { it != 0L } ?: return
+        keepPlayingWhileBuffering = enabled
+        NativePlayerBridge.setStringProperty(current, "cache-pause", if (enabled) "no" else "yes")
+    }
+
     @Synchronized
+    /** Loads another stream into this same player (the music video switch), keeping the window. */
+    fun swapSource(sourceUrl: String, audioUrl: String, startMs: Long, playWhenReady: Boolean) {
+        val current = handle.takeIf { it != 0L } ?: return
+        NativePlayerBridge.swapSource(current, sourceUrl, audioUrl, startMs.coerceAtLeast(0L), playWhenReady)
+    }
+
+    /** Decoder and buffer counters from mpv, for diagnostics. */
+    fun debugStats(): String {
+        val current = handle
+        if (current == 0L) return "no-handle"
+        fun prop(name: String): String = runCatching { NativePlayerBridge.stringProperty(current, name) }.getOrDefault("?")
+        return "dropped=${prop("frame-drop-count")} decDropped=${prop("decoder-frame-drop-count")} " +
+            "pausedForCache=${prop("paused-for-cache")} cacheSecs=${prop("demuxer-cache-duration")} " +
+            "fps=${prop("estimated-vf-fps")} hwdec=${prop("hwdec-current")} vbitrate=${prop("video-bitrate")} " +
+            "vid=${prop("vid")} width=${prop("width")} height=${prop("height")} idle=${prop("core-idle")}"
+    }
+
     fun updateControls(state: PlayerControlsState) {
         host.setControlsVisible(state.controlsVisible)
         val currentHandle = handle
@@ -460,7 +537,16 @@ internal class NativePlayerController(
                 "speed=${stateWithVolume.playbackSpeedLabel} audioLabel=${stateWithVolume.audioLabel} " +
                 "subsLabel=${stateWithVolume.subtitlesLabel} fullscreen=$isFullscreen"
         }
-        NativePlayerBridge.updateControls(current, stateWithVolume.toControlsJson(isFullscreen, ::refreshControlsForImage))
+        val controlsJson = stateWithVolume.toControlsJson(isFullscreen, storyboardJson, ::refreshControlsForImage)
+        controlsExecutor.execute { NativePlayerBridge.updateControls(current, controlsJson) }
+    }
+
+    /** Supplies the seek-bar storyboard as raw controls JSON, or null to clear it. */
+    fun updateStoryboard(json: String?) {
+        if (storyboardJson == json) return
+        storyboardJson = json
+        lastSentControlsStructureKey = null
+        updateControls(controlsState)
     }
 
     private fun refreshControlsForImage() {
@@ -526,6 +612,48 @@ internal class NativePlayerController(
         applyResizeMode()
     }
 
+    /** Sizing for this player only (trailer previews); unlike [setResizeMode] it isn't shared with the other players. */
+    @Volatile
+    private var previewResizeMode: PlayerResizeMode? = null
+
+    fun setPreviewResizeMode(mode: PlayerResizeMode?) {
+        previewResizeMode = mode
+        applyResizeMode()
+    }
+
+    /** The player handle the current extra audio tracks were last added to (0 = none yet). */
+    @Volatile
+    private var additionalAudioTracksAttachedTo = 0L
+
+    // Not synchronized: called from inside attach, which holds other locks.
+    private fun markAdditionalAudioTracksAttached(created: Long) {
+        additionalAudioTracksAttachedTo = created
+    }
+
+    @Synchronized
+    fun setAdditionalAudioTracks(tracks: List<NativeAudioTrack>) {
+        val current = handle
+        // mpv appends on every add, so the same tracks sent again (callers may repeat on every
+        // recomposition) would pile up duplicates, each reopened on every seek.
+        if (current != 0L && current == additionalAudioTracksAttachedTo && tracks == pendingAdditionalAudioTracks) return
+        pendingAdditionalAudioTracks.clear()
+        pendingAdditionalAudioTracks.addAll(tracks)
+        if (current != 0L) {
+            additionalAudioTracksAttachedTo = current
+            tracks.forEach { track ->
+                runCatching {
+                    nativeAddAudioTrack(current, track.url, track.title, track.language, track.isSelected)
+                }.onFailure { error ->
+                    log.w(error) { "extra audio track attach failed" }
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    private fun additionalAudioTracksSnapshot(): List<NativeAudioTrack> =
+        pendingAdditionalAudioTracks.toList()
+
     @Synchronized
     fun setPictureInPictureActive(active: Boolean) {
         pictureInPictureActive = active
@@ -533,7 +661,7 @@ internal class NativePlayerController(
     }
 
     private fun applyResizeMode() {
-        val mode = desktopEffectiveResizeMode(rememberedResizeMode, pictureInPictureActive)
+        val mode = desktopEffectiveResizeMode(previewResizeMode ?: rememberedResizeMode, pictureInPictureActive)
         handle.takeIf { it != 0L }?.let { current ->
             NativePlayerBridge.setResizeMode(
                 handle = current,
@@ -631,8 +759,27 @@ internal class NativePlayerController(
             PlayerControlsAction.KeyboardVolumeUp -> adjustFallbackVolume(10f)
             PlayerControlsAction.PictureInPicture -> togglePictureInPictureFromShortcut()
             PlayerControlsAction.Speed -> cycleFallbackSpeed()
+            PlayerControlsAction.ResizeMode -> cycleFallbackResizeMode()
             else -> Unit
         }
+    }
+
+    @Synchronized
+    private fun cycleFallbackResizeMode() {
+        val next = when (rememberedResizeMode) {
+            PlayerResizeMode.Fit -> PlayerResizeMode.Fill
+            PlayerResizeMode.Fill -> PlayerResizeMode.Zoom
+            PlayerResizeMode.Zoom -> PlayerResizeMode.Stretch
+            PlayerResizeMode.Stretch -> PlayerResizeMode.Fit
+        }
+        setResizeMode(next)
+        val label = when (next) {
+            PlayerResizeMode.Fit -> "Fit"
+            PlayerResizeMode.Fill -> "Fill"
+            PlayerResizeMode.Zoom -> "Zoom"
+            PlayerResizeMode.Stretch -> "Stretch"
+        }
+        updateControls(controlsState.copy(resizeModeLabel = label))
     }
 
     fun togglePictureInPictureFromShortcut() {
@@ -667,6 +814,19 @@ internal class NativePlayerController(
         }
     }
 
+    override val supportsVolumeControl: Boolean get() = true
+
+    /**
+     * Applies a volume from the Music bar. The level is remembered even when the native player is
+     * still being created, so the next created handle starts at the same level.
+     */
+    override fun setVolume(level: Float) {
+        val next = level.coerceDesktopPlayerVolumeLevel()
+        rememberedVolumeLevel = next
+        DesktopPlayerVolumeStorage.saveVolumeLevel(next)
+        setFallbackVolume(next)
+    }
+
     @Synchronized
     private fun setTemporaryVolume(level: Float) {
         val current = handle
@@ -680,14 +840,43 @@ internal class NativePlayerController(
     }
 
     @Synchronized
+    /**
+     * Silences this player without touching the remembered volume the other players use (for
+     * trailer previews). Applies now and again whenever playback (re)starts.
+     */
+    fun setMutedPreview(muted: Boolean) {
+        mutedPreview = muted
+        val current = handle
+        if (current == 0L) return
+        NativePlayerBridge.setVolume(current, if (muted) 0f else rememberedVolumeLevel.coerceDesktopPlayerVolumeLevel())
+    }
+
+    @Volatile
+    private var mutedPreview = false
+
     private fun applyRememberedVolume() {
         val current = handle
         if (current == 0L) return
+        if (mutedPreview) {
+            NativePlayerBridge.setVolume(current, 0f)
+            return
+        }
         val level = rememberedVolumeLevel.coerceDesktopPlayerVolumeLevel()
         currentVolumeLevel = level
         NativePlayerBridge.setVolume(current, level)
         controlsState = controlsState.copy(volumeLevel = level)
         log.d { "applied remembered volume level=$level handle=$current" }
+    }
+
+    @Synchronized
+    private fun applyRememberedAudioFilter() {
+        // The screen's filters, plus audio night mode when it's on, as one chain.
+        val filter = buildAudioFilter(audioFilterItems + listOfNotNull(AudioNightMode.filter()))
+        audioFilter = filter
+        val current = handle
+        if (current == 0L) return
+        runCatching { NativePlayerBridge.setAudioFilter(current, filter) }
+            .onFailure { log.w(it) { "audio filter apply failed" } }
     }
 
     private fun fallbackSeekBy(offsetMs: Long) {
@@ -735,6 +924,11 @@ internal class NativePlayerController(
         onReleased: () -> Unit,
         onReleaseFailed: (String) -> Unit,
     ) {
+        // The floating window is playing this controller, so leaving the page must not stop it.
+        if (DesktopPlayerPictureInPicture.keepsController()) {
+            onReleased()
+            return
+        }
         synchronized(lifecycleLock) {
             releaseRequested = true
         }
@@ -997,6 +1191,7 @@ internal class NativePlayerController(
             initialPositionMs = pending.initialPositionMs,
             decoderPriority = pending.decoderPriority,
             nvidiaRtxSuperResolutionEnabled = pending.nvidiaRtxSuperResolutionEnabled,
+            nvidiaRtxHdrEnabled = pending.nvidiaRtxHdrEnabled,
             onError = pending.onError,
         )
     }
@@ -1005,6 +1200,46 @@ internal class NativePlayerController(
         log.d { "setPlaybackSpeed speed=$speed handle=$handle" }
         handle.takeIf { it != 0L }?.let { NativePlayerBridge.setSpeed(it, speed) }
     }
+
+    override val supportsAudioFilters: Boolean get() = true
+
+    /** Whether this video is anime, for the "Anime only" upscaler setting. */
+    fun applyAnimeUpscaler(isAnime: Boolean) = synchronized(lifecycleLock) {
+        upscalerIsAnime = isAnime
+        applyAnimeUpscalerIfReady()
+    }
+
+    /** Re-applies the upscaler after its settings change. */
+    fun refreshAnimeUpscaler() = synchronized(lifecycleLock) {
+        applyAnimeUpscalerIfReady()
+    }
+
+    private fun applyAnimeUpscalerIfReady() {
+        val target = handle.takeIf { it != 0L } ?: return
+        val active = AnimeUpscalerSettings.activeFor(upscalerIsAnime)
+        val mode = AnimeUpscalerSettings.mode
+        val key = "$target-$active-${mode.storageKey}"
+        if (key == appliedUpscalerKey) return
+        val paths = if (active) listOfNotNull(AnimeShaderProvider.getShaderPath(mode)) else emptyList()
+        runCatching {
+            // The upscaler is wired up for the Windows player only.
+            if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+                check(NativePlayerBridge.setWindowsGlslShaders(target, paths.toTypedArray()))
+            }
+        }.onSuccess {
+            appliedUpscalerKey = key
+        }.onFailure { error ->
+            log.w(error) { "Failed to set anime upscaler shaders active=$active mode=${mode.storageKey}" }
+        }
+    }
+
+    override fun setAudioFilters(filters: List<String>) {
+        audioFilterItems = filters
+        applyRememberedAudioFilter()
+    }
+
+    /** Re-applies the filter chain, e.g. after audio night mode is switched on or off. */
+    fun refreshAudioFilters() = applyRememberedAudioFilter()
 
     override fun getAudioTracks(): List<AudioTrack> =
         decodeTracks { NativePlayerBridge.audioTracksJson(it) }.map { track ->
@@ -1245,11 +1480,13 @@ private fun Int.toHexByte(): String {
 
 private data class PendingSource(
     val sourceUrl: String,
+    val sourceAudioUrl: String? = null,
     val headerLines: List<String>,
     val playWhenReady: Boolean,
     val initialPositionMs: Long,
     val decoderPriority: Int,
     val nvidiaRtxSuperResolutionEnabled: Boolean,
+    val nvidiaRtxHdrEnabled: Boolean,
     val onError: (String?) -> Unit,
 )
 
@@ -1293,6 +1530,11 @@ private fun String.toPlayerControlsAction(): PlayerControlsAction? =
         "external" -> PlayerControlsAction.OpenExternalPlayer
         "submitIntro" -> PlayerControlsAction.SubmitIntro
         "videoSettings" -> PlayerControlsAction.VideoSettings
+        "musicShuffle" -> PlayerControlsAction.MusicShuffle
+        "musicRepeat" -> PlayerControlsAction.MusicRepeat
+        "musicQueue" -> PlayerControlsAction.MusicQueue
+        "musicPlaylist" -> PlayerControlsAction.MusicPlaylist
+        "musicArtist" -> PlayerControlsAction.MusicArtist
         else -> null
     }
 
@@ -1302,7 +1544,11 @@ private data class NativeControlsStructureKey(
     val isInPip: Boolean,
 )
 
-private fun PlayerControlsState.toControlsJson(isFullscreen: Boolean, onImageReady: () -> Unit): String =
+private fun PlayerControlsState.toControlsJson(
+    isFullscreen: Boolean,
+    storyboardJson: String?,
+    onImageReady: () -> Unit,
+): String =
     buildString {
         append('{')
         appendJsonField("title", title)
@@ -1331,9 +1577,17 @@ private fun PlayerControlsState.toControlsJson(isFullscreen: Boolean, onImageRea
         append(',')
         appendJsonField("holdToSpeedEnabled", holdToSpeedEnabled)
         append(',')
+        appendJsonField("osdClockEnabled", osdClockEnabled)
+        append(',')
         appendJsonField("holdToSpeedValue", holdToSpeedValue)
         append(',')
         appendJsonField("isFullscreen", isFullscreen)
+        append(',')
+        appendJsonField("hideControls", hideControls)
+        append(',')
+        appendJsonField("hideBackButton", hideBackButton)
+        append(',')
+        appendJsonField("isLiveStream", isLiveStream)
         append(',')
         appendJsonField("volumeLevel", volumeLevel)
         append(',')
@@ -1360,6 +1614,16 @@ private fun PlayerControlsState.toControlsJson(isFullscreen: Boolean, onImageRea
         appendJsonField("submitIntroLabel", submitIntroLabel)
         append(',')
         appendJsonField("videoSettingsLabel", videoSettingsLabel)
+        append(',')
+        appendJsonArrayField("qualityOptions", qualityOptions) { option -> append(option.toJsonString()) }
+        append(',')
+        appendJsonField("qualityLabel", qualityLabel)
+        append(',')
+        appendJsonField("qualityPanelTitle", qualityPanelTitle)
+        append(',')
+        appendJsonField("showMusicControls", showMusicControls)
+        append(',')
+        appendJsonField("castLabel", castLabel)
         append(',')
         appendJsonField("playbackErrorTitle", playbackErrorTitle)
         append(',')
@@ -1748,6 +2012,8 @@ private fun PlayerControlsState.toControlsJson(isFullscreen: Boolean, onImageRea
             }
             append("]}")
         }
+        append(",\"storyboard\":")
+        append(storyboardJson ?: "null")
         append(",\"party\":")
         append(partyJson.encodeToString(PlayerControlPartyState.serializer(), party.withWebviewImages(onImageReady)))
         append('}')
@@ -2025,3 +2291,24 @@ private fun String.toJsonString(): String =
         }
         append('"')
     }
+
+/**
+ * Builds an mpv `af` value that runs each band through FFmpeg's equalizer filter.
+ * An empty gain list returns an empty string, which clears the filter chain.
+ */
+internal fun buildEqualizerFilter(bandsHz: List<Int>, gainsDb: List<Float>): String {
+    if (bandsHz.isEmpty() || gainsDb.isEmpty()) return ""
+    return buildAudioFilter(
+        bandsHz.zip(gainsDb).map { (frequency, gain) ->
+            "equalizer=f=$frequency:width_type=o:width=1:g=" +
+                String.format(java.util.Locale.US, "%.1f", gain)
+        },
+    )
+}
+
+/** Joins FFmpeg audio filters into the mpv `lavfi` wrapper; empty means no filter chain. */
+internal fun buildAudioFilter(filters: List<String>): String =
+    if (filters.isEmpty()) "" else "lavfi=[${filters.joinToString(",")}]"
+
+
+

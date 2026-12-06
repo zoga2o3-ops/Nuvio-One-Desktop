@@ -569,10 +569,21 @@
     <string name="settings_advanced_section_startup">STARTUP</string>
     <string name="settings_advanced_section_windows_graphics">WINDOWS GRAPHICS</string>
     <string name="settings_advanced_section_diagnostics">DIAGNOSTICS</string>
+<string name="settings_about_send_debug_report">Send debug report</string>
+<string name="settings_about_send_debug_report_description">Send app, device and Live TV details to support</string>
+<string name="debug_report_dialog_title">Send debug report</string>
+<string name="debug_report_dialog_body">The report includes the app and Windows versions, device details, your account support code, Live TV status and the recent OneTube log. Tokens, passwords, email addresses and IP addresses are removed before it leaves this computer.</string>
+<string name="debug_report_send">Send</string>
+<string name="debug_report_sending">Sending report...</string>
+<string name="debug_report_sent">Report sent. Reference: %1$s</string>
+<string name="debug_report_saved">Report saved on this computer. Reference: %1$s</string>
+<string name="debug_report_failed">Couldn\'t send the report. Try again later.</string>
     <string name="settings_advanced_section_discord">DISCORD</string>
     <string name="settings_advanced_section_cache">CACHE</string>
     <string name="settings_advanced_remember_last_profile">Remember Last Profile</string>
     <string name="settings_advanced_remember_last_profile_description">Remember last selected profile at startup</string>
+    <string name="settings_advanced_stop_music_other_media">Stop music for other media</string>
+    <string name="settings_advanced_stop_music_other_media_description">Starting a movie, series or video from OneTube stops Music playback</string>
     <string name="settings_advanced_opengl_renderer">Use OpenGL renderer</string>
     <string name="settings_advanced_opengl_renderer_description">May fix interface stutter or flicker with NVIDIA G-SYNC and some high-refresh-rate displays. Restart Nuvio to apply.</string>
     <string name="settings_advanced_opengl_renderer_external_description">The interface renderer is controlled by SKIKO_RENDER_API or skiko.renderApi. Remove that override to change it here.</string>
@@ -662,6 +673,7 @@
     <string name="downloads_episode_count">%1$d downloaded episode(s)</string>
     <string name="downloads_open_directory">Open downloads folder</string>
     <string name="downloads_open_directory_failed">Couldn&apos;t open downloads folder</string>
+    <string name="downloads_change_directory">Change downloads folder</string>
     <string name="downloads_section_active">Active</string>
     <string name="downloads_section_movies">Movies</string>
     <string name="downloads_section_shows">Shows</string>
@@ -713,6 +725,13 @@
     <string name="settings_appearance_app_language_sheet_title">Choose Language</string>
     <string name="settings_appearance_app_language_restart_title">Restart required</string>
     <string name="settings_appearance_app_language_restart_message">Close and reopen the app to update the layout for this language.</string>
+    <string name="settings_text_size">Text size</string>
+    <string name="settings_text_size_description">Choose how large text appears across Nuvio.</string>
+    <string name="settings_text_size_sheet_title">Text Size</string>
+    <string name="settings_text_size_small">Small</string>
+    <string name="settings_text_size_default">Default</string>
+    <string name="settings_text_size_large">Large</string>
+    <string name="settings_text_size_extra_large">Extra large</string>
     <string name="settings_appearance_nav_bar_style">Navigation Bar</string>
     <string name="settings_appearance_sidebar_style">Sidebar Style</string>
     <string name="settings_appearance_top_bar_style">Top Bar Style</string>
@@ -1267,6 +1286,7 @@
     <string name="settings_playback_subtitle_outline">Outline</string>
     <string name="settings_playback_subtitle_outline_color">Outline Color</string>
     <string name="settings_playback_subtitle_outline_description">Draw a border around subtitle text.</string>
+    <string name="settings_playback_subtitle_outline_width">Outline Thickness</string>
     <string name="settings_playback_subtitle_show_preferred_only">Show Only Preferred Languages</string>
     <string name="settings_playback_subtitle_show_preferred_only_description">Only show subtitles matching your preferred subtitle languages.</string>
     <string name="settings_playback_subtitle_size">Subtitle Size</string>
@@ -2172,6 +2192,8 @@
     <string name="settings_playback_nvidia_rtx_video_section">NVIDIA RTX Video</string>
     <string name="settings_playback_nvidia_rtx_super_resolution">RTX Video Super Resolution</string>
     <string name="settings_playback_nvidia_rtx_super_resolution_desc">Upscale low-resolution video using NVIDIA RTX AI Super Resolution.</string>
+    <string name="settings_playback_nvidia_rtx_hdr">RTX Video HDR</string>
+    <string name="settings_playback_nvidia_rtx_hdr_desc">Converts SDR video to HDR output using NVIDIA RTX AI for better contrast, colors and brightness. Requires Windows HDR enabled and an HDR-capable display.</string>
     <!-- Playback settings iOS video output -->
     <string name="settings_playback_ios_video_output">iOS VIDEO OUTPUT</string>
     <string name="settings_playback_ios_hardware_decoder">Hardware decoder</string>
@@ -2606,6 +2628,8 @@
     <string name="settings_group_watch">Media</string>
     <string name="settings_group_services">Services</string>
     <string name="settings_group_system">System</string>
+    <string name="settings_group_sections">Sections</string>
+    <string name="compose_settings_page_section">Section</string>
     <string name="compose_settings_page_layout">Layout</string>
     <string name="compose_settings_root_layout_description">Home, cards, details, streams, and navigation</string>
     <string name="compose_settings_root_about_description">App info, updates, and acknowledgements</string>

@@ -140,6 +140,7 @@ static constexpr double kMaxVolumePercent = 200.0;
 - (void)setSpeed:(double)speed;
 - (double)speed;
 - (void)setVolume:(double)level;
+- (void)setAudioFilter:(NSString *)filter;
 - (double)volume;
 - (void)setResizeMode:(int)mode;
 - (long long)durationMs;
@@ -2093,6 +2094,11 @@ static void nuvioMpvWakeup(void *ctx) {
     [self writeVolumePercent:level * 100.0];
 }
 
+- (void)setAudioFilter:(NSString *)filter {
+    if (!_mpv) return;
+    mpv_set_property_string(_mpv, "af", filter.UTF8String);
+}
+
 /**
  * Posts the write straight to the mpv core from whatever thread asked.
  *
@@ -3070,6 +3076,7 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_create(
     jstring controlsPageUrl,
     jint decoderPriority,
     jboolean nvidiaRtxSuperResolutionEnabled,
+    jboolean /*nvidiaRtxHdrEnabled*/,
     jobject eventSink
 ) {
     NSView *hostView = (__bridge NSView *)(void *)(intptr_t)hostViewPtr;
@@ -3320,6 +3327,23 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setVolume(
     MpvWebPlayer *player = (__bridge MpvWebPlayer *)(void *)(intptr_t)handle;
     runOnMainAsync(^{
         [player setVolume:level];
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setAudioFilter(
+    JNIEnv *env,
+    jobject /* bridge */,
+    jlong handle,
+    jstring filter
+) {
+    if (handle == 0 || filter == nullptr) return;
+    MpvWebPlayer *player = (__bridge MpvWebPlayer *)(void *)(intptr_t)handle;
+    const char *chars = env->GetStringUTFChars(filter, nullptr);
+    NSString *value = [NSString stringWithUTF8String:chars ?: ""];
+    env->ReleaseStringUTFChars(filter, chars);
+    runOnMainAsync(^{
+        [player setAudioFilter:value];
     });
 }
 

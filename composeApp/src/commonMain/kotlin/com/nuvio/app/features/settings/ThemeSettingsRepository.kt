@@ -46,6 +46,9 @@ object ThemeSettingsRepository {
     private val _navBarGlowEnabled = MutableStateFlow(true)
     val navBarGlowEnabled: StateFlow<Boolean> = _navBarGlowEnabled.asStateFlow()
 
+    private val _desktopTextSize = MutableStateFlow(DesktopTextSize.DEFAULT)
+    val desktopTextSize: StateFlow<DesktopTextSize> = _desktopTextSize.asStateFlow()
+
     private var hasLoaded = false
     private var observesMembership = false
 
@@ -73,6 +76,7 @@ object ThemeSettingsRepository {
         _selectedAppLanguage.value = AppLanguage.DEVICE
         _navBarGlowEnabled.value = true
         _navBarStyle.value = NavBarStyle.ADAPTIVE
+        _desktopTextSize.value = DesktopTextSize.DEFAULT
     }
 
     private fun loadFromDisk() {
@@ -102,6 +106,7 @@ object ThemeSettingsRepository {
         _selectedAppLanguage.value = appLanguage
         _navBarGlowEnabled.value = ThemeSettingsStorage.loadNavBarGlowEnabled() ?: true
         _navBarStyle.value = NavBarStyle.fromKey(ThemeSettingsStorage.loadNavBarStyle())
+        _desktopTextSize.value = DesktopTextSize.fromKey(ThemeSettingsStorage.loadDesktopTextSize())
     }
 
     fun setTheme(theme: AppTheme) {
@@ -167,6 +172,13 @@ object ThemeSettingsRepository {
         if (_navBarGlowEnabled.value == enabled) return
         _navBarGlowEnabled.value = enabled
         ThemeSettingsStorage.saveNavBarGlowEnabled(enabled)
+    }
+
+    fun setDesktopTextSize(size: DesktopTextSize) {
+        ensureLoaded()
+        if (_desktopTextSize.value == size) return
+        _desktopTextSize.value = size
+        ThemeSettingsStorage.saveDesktopTextSize(size.key)
     }
 
     private fun observeMembership() {

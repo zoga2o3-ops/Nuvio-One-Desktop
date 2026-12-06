@@ -715,6 +715,15 @@ private fun MobileSettingsScreen(
                     isTablet = isTabletLayout,
                     uiState = posterCardStyleUiState,
                 )
+                SettingsPage.Section -> item(key = "section-settings") {
+                    SectionSettingsRegistry.selected?.let { entry ->
+                        androidx.compose.foundation.layout.Box(
+                            Modifier.fillMaxWidth().fillParentMaxHeight(0.88f),
+                        ) {
+                            entry.content(Modifier.fillMaxSize())
+                        }
+                    }
+                }
                 SettingsPage.About -> aboutSettingsContent(
                     isTablet = false,
                     onSupportersContributorsClick = onSupportersContributorsClick,
@@ -939,16 +948,28 @@ private fun TabletSettingsScreen(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                 Spacer(modifier = Modifier.height(10.dp))
-                SettingsCategory.entries.forEach { category ->
+                SettingsCategory.entries.filter { it.isAvailable() && it != SettingsCategory.Sections }.forEach { category ->
                     SettingsSidebarItem(
                         label = stringResource(category.labelRes),
                         icon = category.icon,
-                        selected = category == activeCategory,
+                        selected = category == activeCategory && page != SettingsPage.Section,
                         onClick = {
                             selectedCategory = category.name
                             if (page != SettingsPage.Root) {
                                 onPageChange(SettingsPage.Root)
                             }
+                        },
+                    )
+                }
+                // Each app section (OneTube, Live TV, Music, Sports) is listed here with the other categories.
+                SectionSettingsRegistry.entries.forEach { entry ->
+                    SettingsSidebarItem(
+                        label = entry.title,
+                        icon = entry.icon,
+                        selected = page == SettingsPage.Section && SectionSettingsRegistry.selectedId == entry.id,
+                        onClick = {
+                            SectionSettingsRegistry.selectedId = entry.id
+                            if (page != SettingsPage.Section) onPageChange(SettingsPage.Section)
                         },
                     )
                 }
@@ -1028,6 +1049,8 @@ private fun TabletSettingsScreen(
                                     } else {
                                         stringResource(Res.string.compose_settings_page_root)
                                     }
+                                } else if (page == SettingsPage.Section) {
+                                    SectionSettingsRegistry.selected?.title ?: stringResource(page.titleRes)
                                 } else {
                                     stringResource(page.titleRes)
                                 },
@@ -1123,6 +1146,16 @@ private fun TabletSettingsScreen(
                             onPosterCustomizationClick = { openInlinePage(SettingsPage.PosterCustomization) },
                             onHoverPreviewClick = { openInlinePage(SettingsPage.HoverPreview) },
                         )
+                        SettingsPage.Section -> item(key = "section-settings") {
+                            // The section's own scrolling settings, given the page's height.
+                            SectionSettingsRegistry.selected?.let { entry ->
+                                androidx.compose.foundation.layout.Box(
+                                    Modifier.fillMaxWidth().fillParentMaxHeight(0.88f),
+                                ) {
+                                    entry.content(Modifier.fillMaxSize())
+                                }
+                            }
+                        }
                         SettingsPage.HoverPreview -> hoverPreviewSettingsContent(
                             isTablet = true,
                             uiState = posterCardStyleUiState,

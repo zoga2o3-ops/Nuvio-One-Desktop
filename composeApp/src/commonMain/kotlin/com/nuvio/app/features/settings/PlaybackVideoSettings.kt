@@ -41,6 +41,11 @@ internal fun PlaybackVideoSettings(
     var showIosTargetPrimariesDialog by remember { mutableStateOf(false) }
     var showIosTargetTransferDialog by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(if (isTablet) 18.dp else 12.dp)) {
+        if (isDesktop) {
+            SettingsGroup(isTablet = isTablet) {
+                DesktopAnimeUpscalerRows(isTablet = isTablet)
+            }
+        }
         if (!isIos) {
             val decoderEnabled = !settings.externalPlayerEnabled
             val exoOptionsEnabled = decoderEnabled && (isDesktop || settings.androidPlaybackEngine != AndroidPlaybackEngine.Libmpv)
@@ -120,6 +125,14 @@ internal fun PlaybackVideoSettings(
                             checked = settings.nvidiaRtxSuperResolutionEnabled,
                             isTablet = isTablet,
                             onCheckedChange = PlayerSettingsRepository::setNvidiaRtxSuperResolutionEnabled,
+                        )
+                        SettingsGroupDivider(isTablet = isTablet)
+                        SettingsSwitchRow(
+                            title = stringResource(Res.string.settings_playback_nvidia_rtx_hdr),
+                            description = stringResource(Res.string.settings_playback_nvidia_rtx_hdr_desc),
+                            checked = settings.nvidiaRtxHdrEnabled,
+                            isTablet = isTablet,
+                            onCheckedChange = PlayerSettingsRepository::setNvidiaRtxHdrEnabled,
                         )
                     }
                 }

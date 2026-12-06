@@ -1,5 +1,6 @@
 package com.nuvio.app.features.details.components
 
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
@@ -87,7 +88,8 @@ fun DetailMetaInfo(
             .animateContentSize(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        val releaseLine = formatMetaReleaseLineForDetails(meta)
+        val fullReleaseDate by com.nuvio.app.features.details.MetaScreenSettingsRepository.uiState.collectAsStateWithLifecycle()
+        val releaseLine = formatMetaReleaseLineForDetails(meta, fullDate = fullReleaseDate.showFullReleaseDate)
         val runtimeText = formatRuntimeForDisplay(meta.runtime)
         val ageBadge = meta.ageRating?.trim()?.takeIf { it.isNotBlank() }
         val validImdbRating = meta.imdbRating

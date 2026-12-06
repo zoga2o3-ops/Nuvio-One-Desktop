@@ -88,6 +88,15 @@ internal fun PlaybackInterfaceSettings(
                 }
                 SettingsGroupDivider(isTablet = isTablet)
                 SettingsSwitchRow(
+                    title = "On-screen clock",
+                    description = "Show the time, and when the video ends, with the player controls",
+                    checked = settings.osdClockEnabled,
+                    enabled = !settings.externalPlayerEnabled,
+                    isTablet = isTablet,
+                    onCheckedChange = PlayerSettingsRepository::setOsdClockEnabled,
+                )
+                SettingsGroupDivider(isTablet = isTablet)
+                SettingsSwitchRow(
                     title = stringResource(Res.string.settings_playback_hold_to_speed),
                     description = stringResource(Res.string.settings_playback_hold_to_speed_description),
                     checked = settings.holdToSpeedEnabled,

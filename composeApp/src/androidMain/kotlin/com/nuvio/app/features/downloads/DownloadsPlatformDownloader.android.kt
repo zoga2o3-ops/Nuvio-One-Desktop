@@ -99,6 +99,10 @@ internal actual object DownloadsPlatformDownloader {
         return localFile.takeIf { it.exists() }?.toURI()?.toString()
     }
 
+    actual fun supportsChoosingDownloadsDirectory(): Boolean = false
+
+    actual fun chooseDownloadsDirectory(): Boolean = false
+
     actual fun openDownloadsDirectory(): Boolean {
         val context = appContext ?: return false
         val downloadsDir = File(context.filesDir, "downloads").apply { mkdirs() }

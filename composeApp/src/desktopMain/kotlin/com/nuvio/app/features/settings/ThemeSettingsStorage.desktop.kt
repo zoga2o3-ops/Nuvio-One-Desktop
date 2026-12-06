@@ -29,6 +29,7 @@ internal actual object ThemeSettingsStorage {
     private const val selectedAppLanguageKey = "selected_app_language"
     private const val navBarStyleKey = "nav_bar_style"
     private const val navBarGlowEnabledKey = "nav_bar_glow_enabled"
+    private const val desktopTextSizeKey = "desktop_text_size"
     private val profileScopedSyncKeys = listOf(
         selectedThemeKey,
         customThemeColorsKey,
@@ -100,6 +101,12 @@ internal actual object ThemeSettingsStorage {
 
     actual fun saveNavBarGlowEnabled(enabled: Boolean) {
         store.putBoolean(ProfileScopedKey.of(navBarGlowEnabledKey), enabled)
+    }
+
+    actual fun loadDesktopTextSize(): String? = store.getString(desktopTextSizeKey)
+
+    actual fun saveDesktopTextSize(sizeKey: String) {
+        store.putString(desktopTextSizeKey, sizeKey)
     }
 
     actual fun exportToSyncPayload(): JsonObject = buildJsonObject {

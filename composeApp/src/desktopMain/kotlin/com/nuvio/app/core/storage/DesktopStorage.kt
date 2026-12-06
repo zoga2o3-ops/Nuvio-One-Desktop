@@ -143,6 +143,14 @@ internal object DesktopStorage {
             if (changed) persist()
         }
 
+        fun clear() = synchronized(lock) {
+            ensureLoaded()
+            if (properties.isNotEmpty()) {
+                properties.clear()
+                persist()
+            }
+        }
+
         fun clearInMemory() = synchronized(lock) {
             properties.clear()
             loaded = false

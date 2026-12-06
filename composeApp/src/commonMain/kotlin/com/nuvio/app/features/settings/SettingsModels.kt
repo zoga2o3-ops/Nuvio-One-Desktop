@@ -73,6 +73,8 @@ internal enum class SettingsCategory(
     Look(Res.string.settings_group_look, Icons.Default.Palette),
     Watch(Res.string.settings_group_watch, Icons.Rounded.PlayArrow),
     Services(Res.string.settings_group_services, Icons.Default.Link),
+    /** Each app section's own settings (desktop: OneTube, Live TV, Music, Sports); hidden when none. */
+    Sections(Res.string.settings_group_sections, Icons.Default.Dashboard),
     System(Res.string.settings_group_system, Icons.Rounded.Settings),
 }
 
@@ -261,6 +263,12 @@ internal enum class SettingsPage(
         category = SettingsCategory.Services,
         parentPage = Root,
     ),
+    /** One section's settings ([SectionSettingsRegistry.selected]). */
+    Section(
+        titleRes = Res.string.compose_settings_page_section,
+        category = SettingsCategory.Sections,
+        parentPage = Root,
+    ),
 }
 
 internal val SettingsPage.opensInlineOnTablet: Boolean
@@ -278,6 +286,7 @@ internal fun settingsCategoryForName(name: String): SettingsCategory = when (nam
 internal val SettingsPage.icon: ImageVector
     get() = when (this) {
         SettingsPage.Root -> Icons.Rounded.Settings
+        SettingsPage.Section -> SectionSettingsRegistry.selected?.icon ?: Icons.Default.Dashboard
         SettingsPage.Account -> Icons.Default.Person
         SettingsPage.SupportersContributors -> Icons.Default.Favorite
         SettingsPage.LicensesAttributions -> Icons.Default.Info

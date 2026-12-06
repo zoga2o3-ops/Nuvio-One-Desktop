@@ -30,4 +30,10 @@ internal expect object DownloadsPlatformDownloader {
     fun resolveLocalFileUri(localFileUri: String?, destinationFileName: String): String?
 
     fun openDownloadsDirectory(): Boolean
+
+    /** Whether the user can pick where new downloads are saved on this platform. */
+    fun supportsChoosingDownloadsDirectory(): Boolean
+
+    /** Lets the user pick a new downloads folder. Returns true when a folder was chosen. */
+    fun chooseDownloadsDirectory(): Boolean
 }

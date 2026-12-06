@@ -1587,7 +1587,7 @@ JNIEXPORT jlong JNICALL NP(create)(
     JNIEnv *env, jobject /*thiz*/, jlong hostViewPtr, jstring sourceUrl,
     jobjectArray headerLines, jboolean playWhenReady, jlong initialPositionMs,
     jstring controlsPageUrl, jint decoderPriority,
-    jboolean /*nvidiaRtxSuperResolutionEnabled*/, jobject eventSink) {
+    jboolean /*nvidiaRtxSuperResolutionEnabled*/, jboolean /*nvidiaRtxHdrEnabled*/, jobject eventSink) {
 
     // libmpv requires LC_NUMERIC=C (e.g. non-"C" locales with comma
     // decimals make mpv_create fail); the JVM uses java.util.Locale, so
@@ -1838,6 +1838,12 @@ JNIEXPORT void JNICALL NP(setVolume)(JNIEnv *, jobject, jlong handle, jfloat lev
     if (next < 0) next = 0;
     if (next > kMaxVolumePercent) next = kMaxVolumePercent;
     mpvSetDouble(p->mpv, "volume", next);
+}
+
+JNIEXPORT void JNICALL NP(setAudioFilter)(JNIEnv *env, jobject, jlong handle, jstring filter) {
+    Player *p = asPlayer(handle);
+    if (!p || !p->mpv) return;
+    mpv_set_property_string(p->mpv, "af", jstringToUtf8(env, filter).c_str());
 }
 
 JNIEXPORT void JNICALL NP(adjustVolume)(JNIEnv *, jobject, jlong handle, jfloat delta) {

@@ -45,6 +45,10 @@ internal object DesktopWindowModeStorage {
         val y = store.getFloat(WindowYKey) ?: return null
         val width = store.getFloat(WindowWidthKey) ?: return null
         val height = store.getFloat(WindowHeightKey) ?: return null
+        // Minimized windows report SW_MINIMIZE coordinates (-32000) on Windows; never restore
+        // those, and ignore tiny or degenerate saved sizes.
+        if (x < -10_000f || y < -10_000f) return null
+        if (width < 480f || height < 360f) return null
         return DesktopWindowGeometry(x = x, y = y, width = width, height = height)
     }
 

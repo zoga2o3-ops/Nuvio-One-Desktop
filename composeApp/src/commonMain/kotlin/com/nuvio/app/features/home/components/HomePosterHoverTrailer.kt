@@ -16,6 +16,7 @@ import com.nuvio.app.features.details.selectHeroTrailer
 import com.nuvio.app.features.details.youtubePlaybackUrl
 import com.nuvio.app.features.home.MetaPreview
 import com.nuvio.app.features.trailer.TrailerPlaybackResolver
+import com.nuvio.app.features.trailer.resolveOneTubeTrailer
 import com.nuvio.app.features.trailer.TrailerPlaybackSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -81,7 +82,9 @@ internal suspend fun resolveHomePosterHoverTrailerPlaybackSource(
     val trailer = selectHeroTrailer(meta?.trailers.orEmpty())
         ?: return null
     return try {
-        TrailerPlaybackResolver.resolveFromYouTubeUrl(trailer.youtubePlaybackUrl())
+        val youtubeUrl = trailer.youtubePlaybackUrl()
+        // Same order as the TV app: the in-app extractor first, then OneTube's engine as the fallback.
+        TrailerPlaybackResolver.resolveFromYouTubeUrl(youtubeUrl) ?: resolveOneTubeTrailer(youtubeUrl)
     } catch (cancellation: CancellationException) {
         throw cancellation
     } catch (_: Throwable) {

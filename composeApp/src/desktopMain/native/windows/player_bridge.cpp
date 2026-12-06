@@ -1,4 +1,4 @@
-#ifndef WIN32_LEAN_AND_MEAN
+﻿#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
@@ -49,6 +49,7 @@ typedef enum mpv_format {
 typedef enum mpv_event_id {
     MPV_EVENT_NONE = 0,
     MPV_EVENT_SHUTDOWN = 1,
+    MPV_EVENT_VIDEO_RECONFIG = 17,
 } mpv_event_id;
 
 typedef struct mpv_event {
@@ -524,6 +525,7 @@ struct MpvApi {
     using mpv_set_property_string_fn = int (*)(mpv_handle *, const char *, const char *);
     using mpv_get_property_fn = int (*)(mpv_handle *, const char *, mpv_format, void *);
     using mpv_command_fn = int (*)(mpv_handle *, const char **);
+    using mpv_command_async_fn = int (*)(mpv_handle *, uint64_t, const char **);
     using mpv_error_string_fn = const char *(*)(int);
     using mpv_free_fn = void (*)(void *);
     using mpv_wait_event_fn = mpv_event *(*)(mpv_handle *, double);
@@ -542,6 +544,7 @@ struct MpvApi {
     mpv_set_property_string_fn setPropertyString = nullptr;
     mpv_get_property_fn getProperty = nullptr;
     mpv_command_fn command = nullptr;
+    mpv_command_async_fn commandAsync = nullptr;
     mpv_error_string_fn errorString = nullptr;
     mpv_free_fn freeValue = nullptr;
     mpv_wait_event_fn waitEvent = nullptr;
@@ -601,6 +604,7 @@ struct MpvApi {
         setPropertyString = loadSymbol<mpv_set_property_string_fn>("mpv_set_property_string");
         getProperty = loadSymbol<mpv_get_property_fn>("mpv_get_property");
         command = loadSymbol<mpv_command_fn>("mpv_command");
+        commandAsync = loadSymbol<mpv_command_async_fn>("mpv_command_async");
         errorString = loadSymbol<mpv_error_string_fn>("mpv_error_string");
         freeValue = loadSymbol<mpv_free_fn>("mpv_free");
         waitEvent = loadSymbol<mpv_wait_event_fn>("mpv_wait_event");
@@ -862,6 +866,720 @@ void stopWebView2Warmup() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Hidden WebView2 session used by the SmartTube engine to run BotGuard.
+// ---------------------------------------------------------------------------
+
+constexpr UINT WM_NUVIO_POTOKEN_EXEC = WM_APP + 0x4E52;
+
+struct PoTokenExecRequest {
+    std::wstring script;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    bool failed = false;
+    std::string result;
+    std::string error;
+};
+
+class WebView2PoTokenSession {
+public:
+    ~WebView2PoTokenSession() {
+        close();
+    }
+
+    bool start(std::string *error) {
+        thread = std::thread(&WebView2PoTokenSession::run, this);
+
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!readyCv.wait_for(
+                lock,
+                std::chrono::seconds(15),
+                [this] { return ready || failed; })) {
+            if (error) *error = "Timed out starting the WebView2 poToken session";
+            return false;
+        }
+        if (failed) {
+            if (error) *error = failure.empty() ? "WebView2 poToken session failed" : failure;
+            return false;
+        }
+        return true;
+    }
+
+    bool executeScript(const std::string &script, std::string *result, std::string *error) {
+        auto request = std::make_shared<PoTokenExecRequest>();
+        request->script = toWide(script);
+
+        DWORD id = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            id = threadId;
+            if (closed || failed) {
+                if (error) *error = failure.empty() ? "WebView2 poToken session is closed" : failure;
+                return false;
+            }
+        }
+        if (id == 0) {
+            if (error) *error = "WebView2 poToken thread is not ready";
+            return false;
+        }
+
+        auto holder = new std::shared_ptr<PoTokenExecRequest>(request);
+        if (!PostThreadMessageW(id, WM_NUVIO_POTOKEN_EXEC, 0, (LPARAM)holder)) {
+            delete holder;
+            if (error) *error = "Could not post a script to the WebView2 poToken thread";
+            return false;
+        }
+
+        std::unique_lock<std::mutex> lock(request->mutex);
+        if (!request->cv.wait_for(
+                lock,
+                std::chrono::seconds(30),
+                [&request] { return request->done; })) {
+            if (error) *error = "Timed out executing a WebView2 poToken script";
+            return false;
+        }
+        if (request->failed) {
+            if (error) *error = request->error.empty() ? "WebView2 poToken script failed" : request->error;
+            return false;
+        }
+        if (result) *result = request->result;
+        return true;
+    }
+
+    bool takeMessage(int timeoutMs, std::string *message) {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (messages.empty()) {
+            messageCv.wait_for(
+                lock,
+                std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 1),
+                [this] { return !messages.empty() || closed || failed; });
+        }
+        if (messages.empty()) return false;
+        if (message) *message = std::move(messages.front());
+        messages.pop_front();
+        return true;
+    }
+
+    void close() {
+        DWORD id = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            closed = true;
+            id = threadId;
+        }
+        if (id != 0) {
+            PostThreadMessageW(id, WM_QUIT, 0, 0);
+        }
+        if (thread.joinable()) {
+            thread.join();
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        threadId = 0;
+    }
+
+private:
+    void run() {
+        DWORD currentThreadId = GetCurrentThreadId();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            threadId = currentThreadId;
+        }
+
+        MSG queueProbe = {};
+        PeekMessageW(&queueProbe, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+        bool didOleInitialize = SUCCEEDED(OleInitialize(nullptr));
+        if (!didOleInitialize) {
+            markFailed("OleInitialize failed for the WebView2 poToken session");
+            return;
+        }
+
+        std::wstring userDataDir = localAppDataDirectory(L"WebView2-PoToken");
+        HRESULT envResult = CreateCoreWebView2EnvironmentWithOptions(
+            nullptr,
+            userDataDir.c_str(),
+            nullptr,
+            Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+                [this](HRESULT result, ICoreWebView2Environment *environmentResult) -> HRESULT {
+                    if (FAILED(result) || !environmentResult) {
+                        markFailed("Failed to create the WebView2 poToken environment");
+                        PostQuitMessage(0);
+                        return S_OK;
+                    }
+
+                    environment = environmentResult;
+                    HRESULT controllerResult = environmentResult->CreateCoreWebView2Controller(
+                        HWND_MESSAGE,
+                        Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                            [this](HRESULT controllerStatus, ICoreWebView2Controller *controllerResult) -> HRESULT {
+                                if (FAILED(controllerStatus) || !controllerResult) {
+                                    markFailed("Failed to create the WebView2 poToken controller");
+                                    PostQuitMessage(0);
+                                    return S_OK;
+                                }
+
+                                controller = controllerResult;
+                                controller->put_IsVisible(FALSE);
+                                controllerResult->get_CoreWebView2(&webView);
+                                if (!webView) {
+                                    markFailed("Failed to get the WebView2 poToken interface");
+                                    PostQuitMessage(0);
+                                    return S_OK;
+                                }
+
+                                webView->add_WebMessageReceived(
+                                    Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+                                        [this](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *args) -> HRESULT {
+                                            if (!args) return S_OK;
+                                            PWSTR text = nullptr;
+                                            if (SUCCEEDED(args->get_WebMessageAsJson(&text)) && text) {
+                                                std::wstring wide(text);
+                                                CoTaskMemFree(text);
+                                                {
+                                                    std::lock_guard<std::mutex> lock(mutex);
+                                                    messages.push_back(toUtf8(wide));
+                                                }
+                                                messageCv.notify_all();
+                                            }
+                                            return S_OK;
+                                        }).Get(),
+                                    &messageToken);
+
+                                webView->add_NavigationCompleted(
+                                    Callback<ICoreWebView2NavigationCompletedEventHandler>(
+                                        [this](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
+                                            BOOL navigationSucceeded = FALSE;
+                                            if (args) {
+                                                args->get_IsSuccess(&navigationSucceeded);
+                                            }
+                                            if (navigationSucceeded == TRUE) {
+                                                markReady();
+                                            } else {
+                                                markFailed("WebView2 poToken navigation failed");
+                                            }
+                                            return S_OK;
+                                        }).Get(),
+                                    &navigationToken);
+
+                                HRESULT navigateResult = webView->Navigate(L"https://www.youtube.com/robots.txt");
+                                if (FAILED(navigateResult)) {
+                                    markFailed("Could not navigate the WebView2 poToken session");
+                                    PostQuitMessage(0);
+                                }
+                                return S_OK;
+                            }).Get());
+
+                    if (FAILED(controllerResult)) {
+                        markFailed("Failed to create the WebView2 poToken controller");
+                        PostQuitMessage(0);
+                    }
+                    return S_OK;
+                }).Get());
+
+        if (FAILED(envResult)) {
+            markFailed("Failed to create the WebView2 poToken environment");
+        }
+
+        MSG msg = {};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (msg.message == WM_NUVIO_POTOKEN_EXEC) {
+                auto *holder = reinterpret_cast<std::shared_ptr<PoTokenExecRequest> *>(msg.lParam);
+                if (holder) {
+                    std::shared_ptr<PoTokenExecRequest> request = *holder;
+                    delete holder;
+                    executeOnWebViewThread(request);
+                }
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if (webView && messageToken.value != 0) {
+            webView->remove_WebMessageReceived(messageToken);
+        }
+        if (webView && navigationToken.value != 0) {
+            webView->remove_NavigationCompleted(navigationToken);
+        }
+        if (controller) {
+            controller->Close();
+            controller.Reset();
+        }
+        webView.Reset();
+        environment.Reset();
+        if (didOleInitialize) {
+            OleUninitialize();
+        }
+    }
+
+    void executeOnWebViewThread(const std::shared_ptr<PoTokenExecRequest> &request) {
+        if (!webView) {
+            finishRequest(request, false, "WebView2 poToken session is not ready");
+            return;
+        }
+
+        HRESULT result = webView->ExecuteScript(
+            request->script.c_str(),
+            Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+                [request](HRESULT status, LPCWSTR resultJson) -> HRESULT {
+                    std::lock_guard<std::mutex> lock(request->mutex);
+                    request->failed = FAILED(status);
+                    if (!request->failed && resultJson) {
+                        request->result = toUtf8(resultJson);
+                    } else if (request->failed) {
+                        request->error = "WebView2 ExecuteScript failed";
+                    }
+                    request->done = true;
+                    request->cv.notify_all();
+                    return S_OK;
+                }).Get());
+
+        if (FAILED(result)) {
+            finishRequest(request, false, "WebView2 ExecuteScript call failed");
+        }
+    }
+
+    void finishRequest(
+        const std::shared_ptr<PoTokenExecRequest> &request,
+        bool succeeded,
+        const std::string &error
+    ) {
+        std::lock_guard<std::mutex> lock(request->mutex);
+        request->failed = !succeeded;
+        request->error = error;
+        request->done = true;
+        request->cv.notify_all();
+    }
+
+    void markReady() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (ready || failed) return;
+            ready = true;
+        }
+        readyCv.notify_all();
+    }
+
+    void markFailed(const std::string &error) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (ready || failed) return;
+            failed = true;
+            failure = error;
+        }
+        readyCv.notify_all();
+        messageCv.notify_all();
+    }
+
+    std::thread thread;
+    DWORD threadId = 0;
+    std::mutex mutex;
+    std::condition_variable readyCv;
+    std::condition_variable messageCv;
+    bool ready = false;
+    bool failed = false;
+    bool closed = false;
+    std::string failure;
+    std::deque<std::string> messages;
+    ComPtr<ICoreWebView2Environment> environment;
+    ComPtr<ICoreWebView2Controller> controller;
+    ComPtr<ICoreWebView2> webView;
+    EventRegistrationToken messageToken = {};
+    EventRegistrationToken navigationToken = {};
+};
+
+/**
+ * A visible WebView2 login window for Spotify.
+ *
+ * Spotify's `sp_dc` session cookie is HttpOnly, so the page cannot read it
+ * with JavaScript. WebView2's cookie manager can, which lets the app sign in
+ * and save the session without asking the listener to open developer tools.
+ * The window is a normal desktop window with its own persistent WebView2
+ * profile, so a previous login is reused until the listener signs out.
+ */
+class WebView2SpotifyLoginSession {
+public:
+    ~WebView2SpotifyLoginSession() {
+        close();
+    }
+
+    bool start(std::string *error) {
+        thread = std::thread(&WebView2SpotifyLoginSession::run, this);
+
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!readyCv.wait_for(
+                lock,
+                std::chrono::seconds(20),
+                [this] { return ready || failed; })) {
+            if (error) *error = "Timed out opening the Spotify sign-in window";
+            return false;
+        }
+        if (failed) {
+            if (error) *error = failure.empty() ? "Spotify sign-in window failed" : failure;
+            return false;
+        }
+        return true;
+    }
+
+    /** The cookie, or an empty string if the listener closed the window. */
+    std::string awaitCookie(const std::string &previous, int timeoutMs) {
+        std::unique_lock<std::mutex> lock(mutex);
+        cookieCv.wait_for(
+            lock,
+            std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 1),
+            [this, &previous] {
+                return (!cookie.empty() && cookie != previous) || finished;
+            });
+        // A closed window with no new cookie is a cancellation, not a value
+        // the caller should try to validate again.
+        if (finished && cookie == previous) return std::string();
+        return cookie;
+    }
+
+    void close() {
+        DWORD id = 0;
+        HWND hwnd = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed) return;
+            closed = true;
+            id = threadId;
+            hwnd = window.load();
+        }
+        if (hwnd) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        if (id != 0) {
+            PostThreadMessageW(id, WM_QUIT, 0, 0);
+        }
+        if (thread.joinable()) {
+            thread.join();
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        threadId = 0;
+    }
+
+private:
+    static constexpr UINT_PTR kCookieTimerId = 1;
+
+    static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+        auto *self = reinterpret_cast<WebView2SpotifyLoginSession *>(
+            GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (message == WM_NCCREATE) {
+            auto *create = reinterpret_cast<CREATESTRUCTW *>(lParam);
+            self = static_cast<WebView2SpotifyLoginSession *>(create->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        }
+        if (self) {
+            return self->handleWindowMessage(hwnd, message, wParam, lParam);
+        }
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+
+    LRESULT handleWindowMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+        switch (message) {
+            case WM_SIZE:
+                layoutWebView(hwnd);
+                return 0;
+            case WM_TIMER:
+                if (wParam == kCookieTimerId) {
+                    checkCookies();
+                    return 0;
+                }
+                break;
+            case WM_CLOSE:
+                DestroyWindow(hwnd);
+                return 0;
+            case WM_DESTROY:
+                KillTimer(hwnd, kCookieTimerId);
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    finished = true;
+                }
+                cookieCv.notify_all();
+                PostQuitMessage(0);
+                return 0;
+            default:
+                break;
+        }
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+
+    void run() {
+        DWORD currentThreadId = GetCurrentThreadId();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            threadId = currentThreadId;
+        }
+
+        MSG queueProbe = {};
+        PeekMessageW(&queueProbe, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+        bool didOleInitialize = SUCCEEDED(OleInitialize(nullptr));
+        if (!didOleInitialize) {
+            markFailed("OleInitialize failed for the Spotify sign-in window");
+            return;
+        }
+
+        WNDCLASSEXW windowClass = {};
+        windowClass.cbSize = sizeof(windowClass);
+        windowClass.lpfnWndProc = &WebView2SpotifyLoginSession::windowProc;
+        windowClass.hInstance = GetModuleHandleW(nullptr);
+        windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        windowClass.lpszClassName = L"NuvioSpotifyLoginWindow";
+        RegisterClassExW(&windowClass);
+
+        const int width = 1080;
+        const int height = 820;
+        const int x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
+        const int y = (GetSystemMetrics(SM_CYSCREEN) - height) / 2;
+        HWND hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            windowClass.lpszClassName,
+            L"Sign in to Spotify - Nuvio",
+            WS_OVERLAPPEDWINDOW,
+            x,
+            y,
+            width,
+            height,
+            nullptr,
+            nullptr,
+            windowClass.hInstance,
+            this);
+        if (!hwnd) {
+            markFailed("Could not create the Spotify sign-in window");
+            if (didOleInitialize) OleUninitialize();
+            return;
+        }
+        window.store(hwnd);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        SetForegroundWindow(hwnd);
+
+        std::wstring userDataDir = localAppDataDirectory(L"WebView2-Spotify");
+        HRESULT envResult = CreateCoreWebView2EnvironmentWithOptions(
+            nullptr,
+            userDataDir.c_str(),
+            nullptr,
+            Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+                [this, hwnd](HRESULT result, ICoreWebView2Environment *createdEnvironment) -> HRESULT {
+                    if (FAILED(result) || !createdEnvironment) {
+                        markFailed("Failed to create the Spotify WebView2 environment");
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        return S_OK;
+                    }
+                    environment = createdEnvironment;
+                    HRESULT controllerResult = createdEnvironment->CreateCoreWebView2Controller(
+                        hwnd,
+                        Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                            [this, hwnd](HRESULT controllerStatus, ICoreWebView2Controller *createdController) -> HRESULT {
+                                if (FAILED(controllerStatus) || !createdController) {
+                                    markFailed("Failed to create the Spotify WebView2 controller");
+                                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                                    return S_OK;
+                                }
+                                controller = createdController;
+                                controller->put_IsVisible(TRUE);
+                                createdController->get_CoreWebView2(&webView);
+                                if (!webView) {
+                                    markFailed("Failed to get the Spotify WebView2 interface");
+                                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                                    return S_OK;
+                                }
+
+                                ComPtr<ICoreWebView2Settings> settings;
+                                if (SUCCEEDED(webView->get_Settings(&settings)) && settings) {
+                                    settings->put_AreDefaultContextMenusEnabled(FALSE);
+                                    settings->put_IsStatusBarEnabled(FALSE);
+                                    settings->put_AreDevToolsEnabled(FALSE);
+                                }
+
+                                webView->add_NewWindowRequested(
+                                    Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+                                        [this](ICoreWebView2 *, ICoreWebView2NewWindowRequestedEventArgs *args) -> HRESULT {
+                                            if (!args) return S_OK;
+                                            LPWSTR uri = nullptr;
+                                            if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
+                                                if (webView) webView->Navigate(uri);
+                                                CoTaskMemFree(uri);
+                                            }
+                                            args->put_Handled(TRUE);
+                                            return S_OK;
+                                        }).Get(),
+                                    &newWindowToken);
+
+                                layoutWebView(hwnd);
+                                SetTimer(hwnd, kCookieTimerId, 1000, nullptr);
+                                HRESULT navigateResult = webView->Navigate(
+                                    L"https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F");
+                                if (FAILED(navigateResult)) {
+                                    markFailed("Could not open the Spotify sign-in page");
+                                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                                    return S_OK;
+                                }
+                                markReady();
+                                return S_OK;
+                            }).Get());
+                    if (FAILED(controllerResult)) {
+                        markFailed("Failed to create the Spotify WebView2 controller");
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                    return S_OK;
+                }).Get());
+        if (FAILED(envResult)) {
+            markFailed("Failed to create the Spotify WebView2 environment");
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+
+        MSG msg = {};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if (webView && newWindowToken.value != 0) {
+            webView->remove_NewWindowRequested(newWindowToken);
+        }
+        if (controller) {
+            controller->Close();
+            controller.Reset();
+        }
+        webView.Reset();
+        environment.Reset();
+        if (hwnd && IsWindow(hwnd)) {
+            DestroyWindow(hwnd);
+        }
+        window.store(nullptr);
+        UnregisterClassW(windowClass.lpszClassName, windowClass.hInstance);
+        if (didOleInitialize) {
+            OleUninitialize();
+        }
+    }
+
+    void layoutWebView(HWND hwnd) {
+        if (!controller) return;
+        RECT bounds = {};
+        GetClientRect(hwnd, &bounds);
+        controller->put_Bounds(bounds);
+    }
+
+    void checkCookies() {
+        if (!webView || !window.load()) return;
+        bool expected = false;
+        if (!cookieCheckInFlight.compare_exchange_strong(expected, true)) return;
+
+        // The login page lives on accounts.spotify.com and sets a guest
+        // sp_dc. Only the open.spotify.com session is the one worth reading.
+        LPWSTR source = nullptr;
+        if (FAILED(webView->get_Source(&source)) || !source) {
+            cookieCheckInFlight.store(false);
+            return;
+        }
+        std::wstring currentUrl(source);
+        CoTaskMemFree(source);
+        if (currentUrl.find(L"open.spotify.com") == std::wstring::npos) {
+            cookieCheckInFlight.store(false);
+            return;
+        }
+
+        ComPtr<ICoreWebView2_2> webView2;
+        if (FAILED(webView->QueryInterface(IID_PPV_ARGS(&webView2))) || !webView2) {
+            cookieCheckInFlight.store(false);
+            return;
+        }
+        ComPtr<ICoreWebView2CookieManager> cookieManager;
+        if (FAILED(webView2->get_CookieManager(&cookieManager)) || !cookieManager) {
+            cookieCheckInFlight.store(false);
+            return;
+        }
+
+        HRESULT result = cookieManager->GetCookies(
+            L"https://open.spotify.com/",
+            Callback<ICoreWebView2GetCookiesCompletedHandler>(
+                [this](HRESULT status, ICoreWebView2CookieList *cookieList) -> HRESULT {
+                    cookieCheckInFlight.store(false);
+                    if (FAILED(status) || !cookieList) return S_OK;
+
+                    UINT count = 0;
+                    cookieList->get_Count(&count);
+                    for (UINT index = 0; index < count; index++) {
+                        ComPtr<ICoreWebView2Cookie> item;
+                        if (FAILED(cookieList->GetValueAtIndex(index, &item)) || !item) continue;
+
+                        LPWSTR name = nullptr;
+                        if (FAILED(item->get_Name(&name)) || !name) continue;
+                        bool isSessionCookie = std::wstring(name) == L"sp_dc";
+                        CoTaskMemFree(name);
+                        if (!isSessionCookie) continue;
+
+                        LPWSTR value = nullptr;
+                        if (FAILED(item->get_Value(&value)) || !value) continue;
+                        std::string sessionCookie = toUtf8(value);
+                        CoTaskMemFree(value);
+                        if (sessionCookie.empty()) continue;
+
+                        bool changed = false;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            if (cookie != sessionCookie) {
+                                cookie = sessionCookie;
+                                changed = true;
+                            }
+                        }
+                        // Keep polling: the first value can be the guest
+                        // session. Signing in replaces it with the
+                        // authenticated cookie, which wakes the caller.
+                        if (changed) cookieCv.notify_all();
+                        break;
+                    }
+                    return S_OK;
+                }).Get());
+        if (FAILED(result)) {
+            cookieCheckInFlight.store(false);
+        }
+    }
+
+    void markReady() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (ready || failed) return;
+            ready = true;
+        }
+        readyCv.notify_all();
+    }
+
+    void markFailed(const std::string &error) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (ready || failed) return;
+            failed = true;
+            failure = error;
+        }
+        readyCv.notify_all();
+        cookieCv.notify_all();
+    }
+
+    std::thread thread;
+    DWORD threadId = 0;
+    std::mutex mutex;
+    std::condition_variable readyCv;
+    std::condition_variable cookieCv;
+    bool ready = false;
+    bool failed = false;
+    bool closed = false;
+    bool finished = false;
+    std::string failure;
+    std::string cookie;
+    std::atomic<bool> cookieCheckInFlight{false};
+    std::atomic<HWND> window{nullptr};
+    ComPtr<ICoreWebView2Environment> environment;
+    ComPtr<ICoreWebView2Controller> controller;
+    ComPtr<ICoreWebView2> webView;
+    EventRegistrationToken newWindowToken = {};
+};
+
 class WindowsMpvWebPlayer : public std::enable_shared_from_this<WindowsMpvWebPlayer> {
     struct InitializationState {
         std::mutex mutex;
@@ -881,6 +1599,7 @@ public:
         JavaVM *vm,
         int decoderPriority,
         bool nvidiaRtxSuperResolutionEnabled,
+        bool nvidiaRtxHdrEnabled,
         jobject sink,
         jmethodID method
     ) {
@@ -896,8 +1615,8 @@ public:
         auto initState = std::make_shared<InitializationState>();
         auto self = shared_from_this();
         uiThread = std::thread(
-            [self, sourceUrl, headerLines, playWhenReady, initialPositionMs, controlsUrl, decoderPriority, nvidiaRtxSuperResolutionEnabled, initState]() {
-                self->runNativeUiThread(sourceUrl, headerLines, playWhenReady, initialPositionMs, controlsUrl, decoderPriority, nvidiaRtxSuperResolutionEnabled, initState);
+            [self, sourceUrl, headerLines, playWhenReady, initialPositionMs, controlsUrl, decoderPriority, nvidiaRtxSuperResolutionEnabled, nvidiaRtxHdrEnabled, initState]() {
+                self->runNativeUiThread(sourceUrl, headerLines, playWhenReady, initialPositionMs, controlsUrl, decoderPriority, nvidiaRtxSuperResolutionEnabled, nvidiaRtxHdrEnabled, initState);
             }
         );
 
@@ -1003,7 +1722,38 @@ public:
     void onTimer() {
         if (shuttingDown.load()) return;
         layoutNativeSubviews();
+        pollCursorActivity();
         syncControls();
+    }
+
+    /**
+     * The mpv video window can sit above the controls WebView, so pointermove
+     * never reaches the HTML overlay after it auto-hides. Poll the actual mouse
+     * position and reveal the chrome when the cursor moves over the player.
+     */
+    void pollCursorActivity() {
+        if (!containerHwnd || !IsWindow(containerHwnd)) return;
+        POINT cursor = {};
+        if (!GetCursorPos(&cursor)) return;
+        RECT bounds = {};
+        if (!GetWindowRect(containerHwnd, &bounds)) return;
+        bool moved = cursor.x != lastCursorX || cursor.y != lastCursorY;
+        lastCursorX = cursor.x;
+        lastCursorY = cursor.y;
+        if (!moved) return;
+        if (cursor.x < bounds.left || cursor.x >= bounds.right ||
+            cursor.y < bounds.top || cursor.y >= bounds.bottom) {
+            return;
+        }
+        DWORD now = GetTickCount();
+        if (now - lastCursorNotifyTick < 120) return;
+        lastCursorNotifyTick = now;
+        if (webView && controlsWebReady.load()) {
+            webView->ExecuteScript(
+                L"window.nuvioNativeCursorActivity && window.nuvioNativeCursorActivity()",
+                nullptr
+            );
+        }
     }
 
     void updateControlsJson(const std::string &controlsJson) {
@@ -1164,6 +1914,12 @@ public:
         return std::max(0.0, std::min(kMaxVolumePercent, doubleProperty("volume", 100.0))) / 100.0;
     }
 
+    void setAudioFilter(const std::string &filter) {
+        std::lock_guard<std::mutex> lock(mpvMutex);
+        if (!mpv) return;
+        mpvApi().setPropertyString(mpv, "af", filter.c_str());
+    }
+
     void setResizeMode(int mode) {
         switch (mode) {
             case 1:
@@ -1199,6 +1955,7 @@ public:
     }
 
     bool isLoading() {
+        applyPendingAudio();
         bool paused = isPaused();
         bool eofReached = isEnded();
         bool idle = flagProperty("core-idle", true);
@@ -1235,6 +1992,91 @@ public:
         if (!mpv) return;
         mpvApi().setPropertyString(mpv, "alang", languages.c_str());
         mpvApi().setPropertyString(mpv, "aid", "auto");
+    }
+
+    /** Sets one mpv property by name (runtime player settings). */
+    void setStringProperty(const std::string &name, const std::string &value) {
+        std::lock_guard<std::mutex> lock(mpvMutex);
+        if (!mpv) return;
+        mpvApi().setPropertyString(mpv, name.c_str(), value.c_str());
+    }
+
+    void addAudioFile(const std::string &audioUrl) {
+        if (audioUrl.empty()) return;
+        {
+            std::lock_guard<std::mutex> lock(mpvMutex);
+            pendingAudioUrl = audioUrl;
+        }
+        applyPendingAudio();
+    }
+
+    /**
+     * Loads a different stream into this same player (same window, no new player). Used to switch
+     * between the music's audio and its video without recreating the surface.
+     */
+    void swapSource(const std::string &url, const std::string &audioUrl, long long startMs, bool playWhenReady) {
+        if (url.empty()) return;
+        {
+            std::lock_guard<std::mutex> lock(mpvMutex);
+            if (!mpv) return;
+            pendingAudioUrl.clear();
+            pendingExtraAudioTracks.clear();
+            long long safeStart = startMs < 0 ? 0 : startMs;
+            char startBuffer[64];
+            std::snprintf(startBuffer, sizeof(startBuffer), "start=%.3f", (double)safeStart / 1000.0);
+            const char *command[] = {"loadfile", url.c_str(), "replace", "-1", startBuffer, nullptr};
+            mpvApi().command(mpv, command);
+            pendingAudioUrl = audioUrl;
+            // Music video (separate audio and video streams): keep the audio playing while the picture
+            // refills after a seek, instead of pausing both for the cache. Plain audio goes back to the default.
+            mpvApi().setPropertyString(mpv, "cache-pause", audioUrl.empty() ? "yes" : "no");
+        }
+        setPaused(!playWhenReady);
+    }
+
+    void addAudioTrack(const std::string &url, const std::string &title, const std::string &language, bool selected) {
+        if (url.empty()) return;
+        {
+            std::lock_guard<std::mutex> lock(mpvMutex);
+            pendingExtraAudioTracks.push_back({url, title, language, selected});
+        }
+        applyPendingAudio();
+    }
+
+    /**
+     * `audio-add` is rejected while the video is still being opened. Keep the
+     * URLs and retry on the snapshot poll once mpv reports a duration.
+     */
+    void applyPendingAudio() {
+        std::lock_guard<std::mutex> lock(mpvMutex);
+        if (!mpv) return;
+        if (pendingAudioUrl.empty() && pendingExtraAudioTracks.empty()) return;
+        double duration = 0.0;
+        if (mpvApi().getProperty(mpv, "duration", MPV_FORMAT_DOUBLE, &duration) < 0 || duration <= 0.0) {
+            return;
+        }
+        if (!pendingAudioUrl.empty()) {
+            const char *command[] = {"audio-add", pendingAudioUrl.c_str(), "select", nullptr};
+            if (mpvApi().command(mpv, command) < 0) {
+                return;
+            }
+            pendingAudioUrl.clear();
+        }
+        for (auto it = pendingExtraAudioTracks.begin(); it != pendingExtraAudioTracks.end();) {
+            const char *command[] = {
+                "audio-add",
+                it->url.c_str(),
+                it->selected ? "select" : "auto",
+                it->title.c_str(),
+                it->language.c_str(),
+                nullptr
+            };
+            if (mpvApi().command(mpv, command) >= 0) {
+                it = pendingExtraAudioTracks.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     void selectSubtitleTrackId(int trackId) {
@@ -1406,8 +2248,31 @@ private:
 
     std::mutex mpvMutex;
     mpv_handle *mpv = nullptr;
+    std::vector<std::string> appliedShaders;
+
+public:
+    // Replaces mpv's glsl-shaders list (the anime upscaler's Anime4K shader, or none).
+    bool setGlslShaders(const std::vector<std::string> &shaders) {
+        std::lock_guard<std::mutex> lock(mpvMutex);
+        if (!mpv) return false;
+        if (shaders == appliedShaders) return true;
+        // mpv reads a path list separated by ';' on Windows.
+        std::string joined;
+        for (const auto &path : shaders) {
+            if (!joined.empty()) joined += ';';
+            joined += path;
+        }
+        if (mpvApi().setPropertyString(mpv, "glsl-shaders", joined.c_str()) < 0) return false;
+        appliedShaders = shaders;
+        return true;
+    }
+
+private:
     std::thread eventThread;
     std::atomic_bool stopping = false;
+    bool rtxSuperResolution = false;
+    bool rtxHdr = false;
+    std::string appliedVideoFilter;
     std::atomic_bool shuttingDown = false;
     std::atomic_bool hwdecLogged = false;  // one-shot log for hwdec-current
 
@@ -1430,6 +2295,17 @@ private:
     std::atomic_bool layoutSubviewsPending = false;
     std::mutex controlsMutex;
     std::string pendingControlsJson;
+    std::string pendingAudioUrl;
+    struct PendingAudioTrack {
+        std::string url;
+        std::string title;
+        std::string language;
+        bool selected;
+    };
+    std::vector<PendingAudioTrack> pendingExtraAudioTracks;
+    LONG lastCursorX = -1;
+    LONG lastCursorY = -1;
+    DWORD lastCursorNotifyTick = 0;
     double initialStartSeconds = 0.0;
 
     friend LRESULT CALLBACK messageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -1443,11 +2319,12 @@ private:
         std::string controlsUrl,
         int decoderPriority,
         bool nvidiaRtxSuperResolutionEnabled,
+        bool nvidiaRtxHdrEnabled,
         std::shared_ptr<InitializationState> initState
     ) {
         std::string failure;
         try {
-            initializeOnNativeUiThread(sourceUrl, headerLines, playWhenReady, initialPositionMs, controlsUrl, decoderPriority, nvidiaRtxSuperResolutionEnabled);
+            initializeOnNativeUiThread(sourceUrl, headerLines, playWhenReady, initialPositionMs, controlsUrl, decoderPriority, nvidiaRtxSuperResolutionEnabled, nvidiaRtxHdrEnabled);
         } catch (const std::exception &error) {
             failure = error.what();
             cleanupUiResources();
@@ -1478,7 +2355,8 @@ private:
         long long initialPositionMs,
         const std::string &controlsUrl,
         int decoderPriority,
-        bool nvidiaRtxSuperResolutionEnabled
+        bool nvidiaRtxSuperResolutionEnabled,
+        bool nvidiaRtxHdrEnabled
     ) {
         registerWindowClasses();
         uiThreadId = GetCurrentThreadId();
@@ -1530,7 +2408,7 @@ private:
         }
 
         startWebView(controlsUrl);
-        startMpv(sourceUrl, headerLines, playWhenReady, initialPositionMs, decoderPriority, nvidiaRtxSuperResolutionEnabled);
+        startMpv(sourceUrl, headerLines, playWhenReady, initialPositionMs, decoderPriority, nvidiaRtxSuperResolutionEnabled, nvidiaRtxHdrEnabled);
         layoutNativeSubviews();
         if (!SetTimer(messageHwnd, NUVIO_TIMER_ID, 500, nullptr)) {
             throw std::runtime_error("Unable to start native player timer.");
@@ -1725,10 +2603,12 @@ private:
         bool playWhenReady,
         long long initialPositionMs,
         int decoderPriority,
-        bool nvidiaRtxSuperResolutionEnabled
+        bool nvidiaRtxSuperResolutionEnabled,
+        bool nvidiaRtxHdrEnabled
     ) {
         MpvApi &api = mpvApi();
-        bool fastProfile = !nvidiaRtxSuperResolutionEnabled && unifiedMemoryGpu();
+        bool rtxVideoEnabled = nvidiaRtxSuperResolutionEnabled || nvidiaRtxHdrEnabled;
+        bool fastProfile = !rtxVideoEnabled && unifiedMemoryGpu();
         {
             std::lock_guard<std::mutex> lock(mpvMutex);
             // libmpv requires LC_NUMERIC=C: non-"C" locales that use comma
@@ -1750,7 +2630,7 @@ private:
             setMpvOptionStringLocked("keep-open", "yes");
             setMpvOptionStringLocked("volume-max", "200");
             setMpvOptionStringLocked("vo", "gpu-next,gpu,");
-            if (nvidiaRtxSuperResolutionEnabled) {
+            if (rtxVideoEnabled) {
                 setMpvOptionStringLocked("gpu-api", "d3d11");
                 setMpvOptionStringLocked("hwdec", "d3d11va");
                 setMpvOptionStringLocked("d3d11-adapter", "NVIDIA");
@@ -1760,8 +2640,11 @@ private:
             }
             setMpvOptionStringLocked("hwdec-codecs", "all");
 
-            if (nvidiaRtxSuperResolutionEnabled) {
-                setMpvOptionStringLocked("vf", "d3d11vpp=scale=2:scaling-mode=nvidia");
+            rtxSuperResolution = nvidiaRtxSuperResolutionEnabled;
+            rtxHdr = nvidiaRtxHdrEnabled;
+            appliedVideoFilter = rtxVideoFilter(false);
+            if (!appliedVideoFilter.empty()) {
+                setMpvOptionStringLocked("vf", appliedVideoFilter.c_str());
             }
             setMpvOptionStringLocked("target-colorspace-hint", "yes");
             if (decoderPriority == 0) {
@@ -1801,17 +2684,36 @@ private:
                 throw std::runtime_error(std::string("mpv wid option failed: ") + api.errorText(widResult));
             }
 
-            if (!headerLines.empty()) {
+            // A ClearKey key for an IPTV channel comes in as a pseudo header (see playbackHeaders in
+            // IptvModels.kt). It is not an HTTP header: take it out and hand it to ffmpeg's DASH demuxer.
+            const std::string cencKeyPrefix = "X-Nuvio-Cenc-Key:";
+            std::string cencKey;
+            std::vector<std::string> httpHeaderLines;
+            for (const std::string &line : headerLines) {
+                if (line.compare(0, cencKeyPrefix.size(), cencKeyPrefix) == 0) {
+                    std::string value = line.substr(cencKeyPrefix.size());
+                    size_t start = value.find_first_not_of(" \t");
+                    cencKey = start == std::string::npos ? std::string() : value.substr(start);
+                } else {
+                    httpHeaderLines.push_back(line);
+                }
+            }
+
+            if (!httpHeaderLines.empty()) {
                 std::string headers;
-                for (size_t index = 0; index < headerLines.size(); index++) {
+                for (size_t index = 0; index < httpHeaderLines.size(); index++) {
                     if (index > 0) headers.push_back(',');
                     // Escape backslashes and commas in header values
-                    for (char c : headerLines[index]) {
+                    for (char c : httpHeaderLines[index]) {
                         if (c == '\\' || c == ',') headers.push_back('\\');
                         headers.push_back(c);
                     }
                 }
                 setMpvOptionStringLocked("http-header-fields", headers.c_str());
+            }
+            if (!cencKey.empty()) {
+                std::string lavfOptions = "cenc_decryption_key=" + cencKey;
+                setMpvOptionStringLocked("demuxer-lavf-o", lavfOptions.c_str());
             }
 
             int initResult = api.initialize(mpv);
@@ -2028,6 +2930,33 @@ private:
         }
     }
 
+    std::string rtxVideoFilter(bool sourceIsSdr) const {
+        const bool hdr = rtxHdr && sourceIsSdr;
+        if (rtxSuperResolution && hdr) {
+            return "d3d11vpp=scale=2:scaling-mode=nvidia:format=x2bgr10:nvidia-true-hdr,format=x2bgr10:transfer=pq:primaries=bt.2020";
+        }
+        if (rtxSuperResolution) {
+            return "d3d11vpp=scale=2:scaling-mode=nvidia";
+        }
+        if (hdr) {
+            return "d3d11vpp=format=x2bgr10:nvidia-true-hdr,format=x2bgr10:transfer=pq:primaries=bt.2020";
+        }
+        return "";
+    }
+
+    void updateRtxVideoFilter() {
+        if (!rtxHdr) return;
+        std::string gamma = stringProperty("video-params/gamma", "");
+        if (gamma.empty()) return;
+        const bool sourceIsSdr = gamma != "pq" && gamma != "hlg";
+        std::string wanted = rtxVideoFilter(sourceIsSdr);
+        if (wanted == appliedVideoFilter) return;
+        std::lock_guard<std::mutex> lock(mpvMutex);
+        if (!mpv) return;
+        mpvApi().setPropertyString(mpv, "vf", wanted.c_str());
+        appliedVideoFilter = wanted;
+    }
+
     void drainMpvEvents() {
         while (!stopping.load()) {
             mpv_handle *current = nullptr;
@@ -2043,6 +2972,9 @@ private:
             if (!event) continue;
             if (event->event_id == MPV_EVENT_SHUTDOWN) {
                 return;
+            }
+            if (event->event_id == MPV_EVENT_VIDEO_RECONFIG) {
+                updateRtxVideoFilter();
             }
         }
     }
@@ -2146,6 +3078,14 @@ private:
             cargs.push_back(arg.c_str());
         }
         cargs.push_back(nullptr);
+        // Loading a subtitle file can take seconds (YouTube throttles it). Sent synchronously, it would hold the
+        // player lock the whole time and freeze every status update, so it's queued for mpv to run in the background.
+        // Every command is queued for mpv rather than run here: loading a video or subtitle can take seconds, and a
+        // synchronous command holds the lock that the screen's status updates need, which froze the window.
+        if (mpvApi().commandAsync) {
+            mpvApi().commandAsync(mpv, 0, cargs.data());
+            return;
+        }
         mpvApi().command(mpv, cargs.data());
     }
 
@@ -2410,6 +3350,7 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_create(
     jstring controlsPageUrl,
     jint decoderPriority,
     jboolean nvidiaRtxSuperResolutionEnabled,
+    jboolean nvidiaRtxHdrEnabled,
     jobject eventSink
 ) {
     HWND hostHwnd = (HWND)(intptr_t)hostViewPtr;
@@ -2445,6 +3386,7 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_create(
             javaVm,
             decoderPriority,
             nvidiaRtxSuperResolutionEnabled == JNI_TRUE,
+            nvidiaRtxHdrEnabled == JNI_TRUE,
             eventSinkRef,
             eventMethod
         );
@@ -2468,6 +3410,105 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_warmupWebView2(JNI
 extern "C" JNIEXPORT void JNICALL
 Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_shutdownWebView2Warmup(JNIEnv *, jobject) {
     stopWebView2Warmup();
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_createPoTokenWebView(JNIEnv *env, jobject) {
+    auto *session = new WebView2PoTokenSession();
+    std::string error;
+    if (!session->start(&error)) {
+        delete session;
+        throwJavaError(env, error.empty() ? "Could not create the WebView2 poToken session" : error);
+        return 0;
+    }
+    return (jlong)(intptr_t)session;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_executePoTokenScript(
+    JNIEnv *env,
+    jobject,
+    jlong handle,
+    jstring script
+) {
+    auto *session = reinterpret_cast<WebView2PoTokenSession *>(handle);
+    if (!session) return nullptr;
+
+    std::string result;
+    std::string error;
+    if (!session->executeScript(jstringToUtf8(env, script), &result, &error)) {
+        throwJavaError(env, error.empty() ? "WebView2 poToken script failed" : error);
+        return nullptr;
+    }
+    return newJavaStringUtf8(env, result);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_takePoTokenMessage(
+    JNIEnv *env,
+    jobject,
+    jlong handle,
+    jint timeoutMs
+) {
+    auto *session = reinterpret_cast<WebView2PoTokenSession *>(handle);
+    if (!session) return nullptr;
+
+    std::string message;
+    if (!session->takeMessage((int)timeoutMs, &message)) {
+        return nullptr;
+    }
+    return newJavaStringUtf8(env, message);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_destroyPoTokenWebView(
+    JNIEnv *,
+    jobject,
+    jlong handle
+) {
+    if (handle == 0) return;
+    auto *session = reinterpret_cast<WebView2PoTokenSession *>(handle);
+    delete session;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_createSpotifyLoginWebView(JNIEnv *env, jobject) {
+    auto *session = new WebView2SpotifyLoginSession();
+    std::string error;
+    if (!session->start(&error)) {
+        delete session;
+        throwJavaError(env, error.empty() ? "Could not open the Spotify sign-in window" : error);
+        return 0;
+    }
+    return (jlong)(intptr_t)session;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_awaitSpotifyCookie(
+    JNIEnv *env,
+    jobject,
+    jlong handle,
+    jstring previous,
+    jint timeoutMs
+) {
+    auto *session = reinterpret_cast<WebView2SpotifyLoginSession *>(handle);
+    if (!session) return nullptr;
+
+    std::string previousCookie = jstringToUtf8(env, previous);
+    std::string cookie = session->awaitCookie(previousCookie, (int)timeoutMs);
+    if (cookie.empty()) return nullptr;
+    return newJavaStringUtf8(env, cookie);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_destroySpotifyLoginWebView(
+    JNIEnv *,
+    jobject,
+    jlong handle
+) {
+    if (handle == 0) return;
+    auto *session = reinterpret_cast<WebView2SpotifyLoginSession *>(handle);
+    delete session;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -2720,6 +3761,14 @@ static LRESULT CALLBACK pipWindowSubclassProc(HWND hwnd, UINT message, WPARAM wP
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setWindowsGlslShaders(
+    JNIEnv *env, jobject, jlong handle, jobjectArray shaders
+) {
+    auto player = playerFromHandle(handle);
+    return player && player->setGlslShaders(jstringArrayToVector(env, shaders)) ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setWindowResizable(
     JNIEnv *, jobject, jlong windowHwnd, jboolean enabled
@@ -2833,6 +3882,12 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setVolume(JNIEnv *
     if (player) player->setVolume(level);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setAudioFilter(JNIEnv *env, jobject, jlong handle, jstring filter) {
+    auto player = playerFromHandle(handle);
+    if (player) player->setAudioFilter(jstringToUtf8(env, filter));
+}
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_durationMs(JNIEnv *, jobject, jlong handle) {
     auto player = playerFromHandle(handle);
@@ -2915,6 +3970,63 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setAudioLanguages(JNIEnv *env, jobject, jlong handle, jstring languages) {
     auto player = playerFromHandle(handle);
     if (player) player->setAudioLanguages(jstringToUtf8(env, languages));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_swapSource(JNIEnv *env, jobject, jlong handle, jstring url, jstring audioUrl, jlong startMs, jboolean playWhenReady) {
+    auto player = playerFromHandle(handle);
+    if (!player) return;
+    try {
+        player->swapSource(jstringToUtf8(env, url), jstringToUtf8(env, audioUrl), (long long)startMs, playWhenReady == JNI_TRUE);
+    } catch (const std::exception &error) {
+        throwJavaError(env, error.what());
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setStringProperty(JNIEnv *env, jobject, jlong handle, jstring name, jstring value) {
+    auto player = playerFromHandle(handle);
+    if (!player) return;
+    try {
+        player->setStringProperty(jstringToUtf8(env, name), jstringToUtf8(env, value));
+    } catch (const std::exception &error) {
+        throwJavaError(env, error.what());
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setAudioFile(JNIEnv *env, jobject, jlong handle, jstring url) {
+    auto player = playerFromHandle(handle);
+    if (!player) return;
+    try {
+        player->addAudioFile(jstringToUtf8(env, url));
+    } catch (const std::exception &error) {
+        throwJavaError(env, error.what());
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_addAudioTrack(
+    JNIEnv *env,
+    jobject,
+    jlong handle,
+    jstring url,
+    jstring title,
+    jstring language,
+    jboolean selected
+) {
+    auto player = playerFromHandle(handle);
+    if (!player) return;
+    try {
+        player->addAudioTrack(
+            jstringToUtf8(env, url),
+            jstringToUtf8(env, title),
+            jstringToUtf8(env, language),
+            selected == JNI_TRUE
+        );
+    } catch (const std::exception &error) {
+        throwJavaError(env, error.what());
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -3050,3 +4162,5 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setSubtitleAppeara
         shadowOffset
     );
 }
+
+

@@ -391,6 +391,16 @@ internal fun settingsSearchEntries(
         pageLabel = appearancePage,
         section = stringResource(Res.string.settings_appearance_section_display),
     )
+    if (isDesktop) {
+        addRow(
+            page = SettingsPage.Appearance,
+            key = "text-size",
+            title = stringResource(Res.string.settings_text_size),
+            description = stringResource(Res.string.settings_text_size_description),
+            pageLabel = appearancePage,
+            section = stringResource(Res.string.settings_appearance_section_display),
+        )
+    }
     if (liquidGlassNativeTabBarSupported) {
         addRow(
             page = SettingsPage.Layout,

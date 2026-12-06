@@ -193,6 +193,8 @@ internal class DesktopAppFullscreenController {
 
         val wasMaximized = (window as? Frame)?.extendedState == Frame.MAXIMIZED_BOTH ||
             windowState.placement == WindowPlacement.Maximized
+        val previousBounds = window.bounds
+        val previousPlacement = windowState.placement
 
         val hwnd = AwtNativeViewResolver.resolveNativeViewPointer(window)
         NativePlayerBridge.setWindowBorderlessFullscreen(
@@ -203,11 +205,19 @@ internal class DesktopAppFullscreenController {
             width = (screenBounds.width * scaleX).toInt(),
             height = (screenBounds.height * scaleY).toInt(),
         )
+        // The native call resizes the HWND directly; tell AWT/Compose the new size too,
+        // so the player relayouts to fill the screen instead of keeping its windowed size.
+        window.setBounds(screenBounds)
+        windowState.placement = WindowPlacement.Fullscreen
         windowsFullscreenState = WindowsFullscreenState(
             window = window,
             windowHwnd = hwnd,
             wasMaximized = wasMaximized,
+            previousBounds = previousBounds,
+            previousPlacement = previousPlacement,
         )
+        window.revalidate()
+        window.repaint()
         window.toFront()
         window.requestFocus()
     }
@@ -232,7 +242,8 @@ internal class DesktopAppFullscreenController {
                 windowState?.placement = WindowPlacement.Maximized
             } else {
                 window.extendedState = Frame.NORMAL
-                windowState?.placement = WindowPlacement.Floating
+                window.setBounds(fullscreenState.previousBounds)
+                windowState?.placement = fullscreenState.previousPlacement
             }
             window.revalidate()
             window.repaint()
@@ -243,6 +254,8 @@ internal class DesktopAppFullscreenController {
         val window: Window,
         val windowHwnd: Long,
         val wasMaximized: Boolean,
+        val previousBounds: java.awt.Rectangle,
+        val previousPlacement: WindowPlacement,
     )
 }
 
@@ -270,6 +283,11 @@ internal fun applyMacosComposeFullscreenExit(
 
 internal fun installDesktopAppFullscreenShortcuts(window: Window): () -> Unit {
     val dispatcher = KeyEventDispatcher { event ->
+        // Escape leaves full screen while the window is full screen.
+        if (event.id == KeyEvent.KEY_PRESSED && event.keyCode == KeyEvent.VK_ESCAPE && isDesktopAppFullscreen(window)) {
+            toggleDesktopAppFullscreen(window)
+            return@KeyEventDispatcher true
+        }
         if (!event.isDesktopAppFullscreenShortcut()) return@KeyEventDispatcher false
         toggleDesktopAppFullscreen(window)
         true

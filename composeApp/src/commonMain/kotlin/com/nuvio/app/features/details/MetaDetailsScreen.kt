@@ -790,6 +790,9 @@ fun MetaDetailsScreen(
                     if (resolvedSource == null) {
                         heroTrailerFinished = true
                     } else {
+                        // Settings → Hero trailer delay.
+                        val waitSeconds = metaScreenSettingsUiState.heroTrailerDelaySeconds
+                        if (waitSeconds > 0) delay(waitSeconds * 1_000L)
                         heroTrailerPlaybackSource = resolvedSource
                     }
                 }

@@ -425,6 +425,39 @@ class SimklSyncEngineTest {
         }
     }
 
+    @Test
+    fun `delta keeps cross reference ids the incoming entry omits`() = runBlocking {
+        val retained = entry(SimklMediaType.SHOWS, "1").copy(
+            show = media("1").copy(
+                ids = buildJsonObject {
+                    put("simkl", 1L)
+                    put("imdb", "tt1520211")
+                    put("tvdb", "153021")
+                },
+            ),
+        )
+        val current = SimklSyncSnapshot(
+            isInitialized = true,
+            watermark = "v1",
+            activities = activities(all = "v1", library = "l1"),
+            entries = listOf(retained),
+        )
+        val thin = entry(SimklMediaType.SHOWS, "1").copy(
+            show = media("1").copy(ids = buildJsonObject { put("simkl", 1L) }),
+        )
+        val remote = ScriptedRemote(
+            Step.Activities(activities(all = "v2", library = "l2")),
+            Step.AllItems(null, responseOf(thin)),
+        )
+
+        val result = SimklSyncEngine(remote) { 900L }.synchronize(current)
+
+        val ids = result.entries.single().media?.ids
+        assertEquals("tt1520211", ids?.idValue("imdb"))
+        assertEquals("153021", ids?.idValue("tvdb"))
+        assertTrue(remote.isExhausted)
+    }
+
     private sealed interface Step {
         data class Activities(val value: SimklActivities) : Step
         data class AllItems(val type: SimklMediaType?, val value: SimklAllItemsResponse) : Step

@@ -98,8 +98,9 @@ internal object TrailerExtractionPlatform {
         bestVideo: StreamCandidate?,
         bestAudio: StreamCandidate?,
     ): TrailerPlaybackSource? = withContext(Dispatchers.IO) {
-        val bestCombinedIsManifest = bestManifest != null &&
-            (bestProgressive == null || bestManifest.height > bestProgressive.height)
+        // A progressive file (with its sound) starts reliably; HLS manifests stall in the player, so they're only
+        // used when there's no progressive file.
+        val bestCombinedIsManifest = bestManifest != null && bestProgressive == null
         val preferManifestPlayback = bestManifest != null &&
             (bestVideo == null || bestManifest.height >= bestVideo.height)
         val combinedUrl = if (bestCombinedIsManifest) {

@@ -17,7 +17,7 @@ internal fun LazyListScope.settingsRootContent(
     showNotificationsEntry: Boolean = true,
     category: SettingsCategory? = null,
 ) {
-    SettingsCategory.entries.filter { category == null || it == category }.forEach { group ->
+    SettingsCategory.entries.filter { (category == null || it == category) && it.isAvailable() }.forEach { group ->
         item(key = group.name) {
             SettingsGroup(isTablet = isTablet) {
                 when (group) {
@@ -93,6 +93,21 @@ internal fun LazyListScope.settingsRootContent(
                             isTablet = isTablet,
                             onPageClick = onPageClick,
                         )
+                    }
+                    SettingsCategory.Sections -> {
+                        SectionSettingsRegistry.entries.forEachIndexed { index, entry ->
+                            if (index > 0) SettingsGroupDivider(isTablet = isTablet)
+                            SettingsNavigationRow(
+                                title = entry.title,
+                                description = entry.description,
+                                icon = entry.icon,
+                                isTablet = isTablet,
+                                onClick = {
+                                    SectionSettingsRegistry.selectedId = entry.id
+                                    onPageClick(SettingsPage.Section)
+                                },
+                            )
+                        }
                     }
                     SettingsCategory.System -> {
                         if (showNotificationsEntry) {

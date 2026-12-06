@@ -84,6 +84,25 @@ internal fun LazyListScope.advancedSettingsContent(
             }
         }
     }
+    if (MediaInterruptSettings.isSupported) {
+        item {
+            var stopMusic by remember { mutableStateOf(MediaInterruptSettings.stopMusicOnOtherMedia) }
+            SettingsSection(title = "Playback", isTablet = isTablet) {
+                SettingsGroup(isTablet = isTablet) {
+                    SettingsSwitchRow(
+                        title = "Stop music for other media",
+                        description = "Starting a movie, series or video from OneTube stops Music playback",
+                        checked = stopMusic,
+                        isTablet = isTablet,
+                        onCheckedChange = {
+                            stopMusic = it
+                            MediaInterruptSettings.setStopMusicOnOtherMedia(it)
+                        },
+                    )
+                }
+            }
+        }
+    }
     if (DesktopRendererSettings.isSupported) {
         item {
             val externallyControlled = remember { DesktopRendererSettings.isExternallyControlled }

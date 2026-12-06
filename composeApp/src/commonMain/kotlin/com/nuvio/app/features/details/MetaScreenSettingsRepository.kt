@@ -86,6 +86,10 @@ data class MetaScreenSettingsUiState(
     val posterTransitionEnabled: Boolean = false,
     val showOverallRatings: Boolean = true,
     val episodeRatingsVisibility: EpisodeRatingsVisibility = EpisodeRatingsVisibility.SHOW_ALL,
+    /** Show the full release date ("March 3, 2026") instead of just the year. */
+    val showFullReleaseDate: Boolean = false,
+    /** Seconds to wait on a details page before the hero trailer starts. */
+    val heroTrailerDelaySeconds: Int = 0,
 )
 
 enum class MetaEpisodeCardStyle {
@@ -144,6 +148,10 @@ private data class StoredMetaScreenSettingsPayload(
     val showOverallRatings: Boolean = true,
     @SerialName("episode_ratings_visibility")
     val episodeRatingsVisibility: String = EpisodeRatingsVisibility.SHOW_ALL.name,
+    @SerialName("show_full_release_date")
+    val showFullReleaseDate: Boolean = false,
+    @SerialName("hero_trailer_delay_seconds")
+    val heroTrailerDelaySeconds: Int = 0,
 )
 
 private data class MetaScreenSectionDefinition(
@@ -222,6 +230,8 @@ object MetaScreenSettingsRepository {
     private var episodeCardStyle: MetaEpisodeCardStyle = MetaEpisodeCardStyle.Horizontal
     private var blurUnwatchedEpisodes: Boolean = false
     private var showOverallRatings: Boolean = true
+    private var showFullReleaseDate: Boolean = false
+    private var heroTrailerDelaySeconds: Int = 0
     private var episodeRatingsVisibility: EpisodeRatingsVisibility = EpisodeRatingsVisibility.SHOW_ALL
     private var posterTransitionEnabled: Boolean = false
     private fun localizedString(resource: StringResource): String = runBlocking { getString(resource) }
@@ -245,6 +255,8 @@ object MetaScreenSettingsRepository {
                 blurUnwatchedEpisodes = parsed.blurUnwatchedEpisodes
                 posterTransitionEnabled = parsed.posterTransitionEnabled
                 showOverallRatings = parsed.showOverallRatings
+                showFullReleaseDate = parsed.showFullReleaseDate
+                heroTrailerDelaySeconds = parsed.heroTrailerDelaySeconds.coerceIn(0, 30)
                 episodeRatingsVisibility = EpisodeRatingsVisibility.parse(parsed.episodeRatingsVisibility)
                 preferences = parsed.items.mapNotNull { item ->
                     val key = runCatching { MetaScreenSectionKey.valueOf(item.key) }.getOrNull() ?: return@mapNotNull null
@@ -268,6 +280,8 @@ object MetaScreenSettingsRepository {
         blurUnwatchedEpisodes = false
         posterTransitionEnabled = false
         showOverallRatings = true
+        showFullReleaseDate = false
+        heroTrailerDelaySeconds = 0
         episodeRatingsVisibility = EpisodeRatingsVisibility.SHOW_ALL
         _uiState.value = MetaScreenSettingsUiState()
         ensureLoaded()
@@ -308,6 +322,20 @@ object MetaScreenSettingsRepository {
     fun setBlurUnwatchedEpisodes(enabled: Boolean) {
         ensureLoaded()
         blurUnwatchedEpisodes = enabled
+        publish()
+        persist()
+    }
+
+    fun setShowFullReleaseDate(enabled: Boolean) {
+        ensureLoaded()
+        showFullReleaseDate = enabled
+        publish()
+        persist()
+    }
+
+    fun setHeroTrailerDelaySeconds(seconds: Int) {
+        ensureLoaded()
+        heroTrailerDelaySeconds = seconds.coerceIn(0, 30)
         publish()
         persist()
     }
@@ -356,6 +384,8 @@ object MetaScreenSettingsRepository {
         blurUnwatchedEpisodes = false
         posterTransitionEnabled = false
         showOverallRatings = true
+        showFullReleaseDate = false
+        heroTrailerDelaySeconds = 0
         episodeRatingsVisibility = EpisodeRatingsVisibility.SHOW_ALL
         _uiState.value = MetaScreenSettingsUiState()
     }
@@ -410,6 +440,8 @@ object MetaScreenSettingsRepository {
         blurUnwatchedEpisodes = false
         posterTransitionEnabled = false
         showOverallRatings = true
+        showFullReleaseDate = false
+        heroTrailerDelaySeconds = 0
         episodeRatingsVisibility = EpisodeRatingsVisibility.SHOW_ALL
         normalizePreferences()
         publish()
@@ -484,6 +516,8 @@ object MetaScreenSettingsRepository {
             blurUnwatchedEpisodes = blurUnwatchedEpisodes,
             posterTransitionEnabled = posterTransitionEnabled,
             showOverallRatings = showOverallRatings,
+            showFullReleaseDate = showFullReleaseDate,
+            heroTrailerDelaySeconds = heroTrailerDelaySeconds,
             episodeRatingsVisibility = episodeRatingsVisibility,
         )
     }
@@ -501,6 +535,8 @@ object MetaScreenSettingsRepository {
                     blurUnwatchedEpisodes = blurUnwatchedEpisodes,
                     posterTransitionEnabled = posterTransitionEnabled,
                     showOverallRatings = showOverallRatings,
+                    showFullReleaseDate = showFullReleaseDate,
+                    heroTrailerDelaySeconds = heroTrailerDelaySeconds,
                     episodeRatingsVisibility = episodeRatingsVisibility.name,
                 ),
             ),

@@ -2,18 +2,29 @@ package com.nuvio.app
 
 import com.nuvio.app.features.autosync.AutoSyncPreferencesDesktop
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.awt.SwingWindow
 import androidx.compose.ui.configureSwingGlobalsForCompose
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import org.jetbrains.compose.resources.painterResource
 import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.WindowPosition
@@ -21,10 +32,31 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import androidx.compose.ui.unit.dp
 import com.nuvio.app.core.deeplink.handleAppUrl
+import com.nuvio.app.core.deeplink.buildMetaDeepLinkUrl
+import com.nuvio.app.core.diagnostics.DebugReportHost
+import com.nuvio.app.core.diagnostics.DesktopDebugReport
 import com.nuvio.app.core.diagnostics.SentryInitializer
 import com.nuvio.app.core.ui.NuvioTheme
+import com.nuvio.app.core.ui.LocalNuvioPlatformDensity
+import com.nuvio.app.features.settings.ThemeSettingsRepository
 import com.nuvio.app.core.ui.ProvideDesktopWindowInsets
 import com.nuvio.app.features.discordrpc.DiscordPresenceManager
+import com.nuvio.app.features.iptv.IptvDesktopScreen
+import com.nuvio.app.features.iptv.IptvLoadingPill
+import com.nuvio.app.features.iptv.CalendarDesktopScreen
+import com.nuvio.app.features.iptv.IptvCalendarPlan
+import com.nuvio.app.features.iptv.IptvCalendarPlans
+import com.nuvio.app.features.iptv.IptvCalendarStore
+import com.nuvio.app.features.iptv.IptvSession
+import com.nuvio.app.features.iptv.buildIptvCalendarDays
+import com.nuvio.app.features.iptv.fromNow
+import com.nuvio.app.features.sports.SportsDesktopScreen
+import com.nuvio.app.features.youtube.MusicDesktopScreen
+import com.nuvio.app.features.youtube.MusicPlaybackQueue
+import com.nuvio.app.features.youtube.MusicPlayerHost
+import com.nuvio.app.features.youtube.YouTubeDesktopScreen
+import com.nuvio.app.features.youtube.YouTubeVideoItem
+import com.nuvio.app.features.home.HomeYouTubeContinueWatchingItem
 import com.nuvio.app.features.p2p.P2pStreamingEngine
 import com.nuvio.app.features.plugins.configureDesktopQuickJsLibrary
 import com.nuvio.app.features.player.PlatformPlayerSurface
@@ -62,6 +94,8 @@ fun main(args: Array<String>) {
     }
     applyDesktopRendererPreference()
     SentryInitializer.start()
+    DebugReportHost.available = true
+    DebugReportHost.send = { DesktopDebugReport.send() }
     configureDesktopQuickJsLibrary()
     configureDesktopChrome()
     configureLinuxSwingGlobalsBeforeAwt()
@@ -73,10 +107,44 @@ fun main(args: Array<String>) {
     ProfileRepository.loadCachedProfiles()
     AppIconRepository.ensureLoaded()
     AutoSyncPreferencesDesktop.initialize()
+    registerSectionSettings()
     DiscordPresenceManager.start()
+    // Playlists kept twice after combining two setups: one copy each (the removal then syncs).
+    runCatching { com.nuvio.app.features.iptv.sync.LiveTvSyncLocal.collapseDuplicates() }
+    // Live TV sync (Google Drive and Nuvio account), shared with the TV apps.
+    com.nuvio.app.features.iptv.sync.LiveTvDriveSync.start()
+    com.nuvio.app.features.iptv.sync.LiveTvCloudSync.start()
 
     application {
         val appIconState by AppIconRepository.state.collectAsState()
+        // Lets a packaged build open straight into a section for visual checks:
+        // set NUVIO_DESKTOP_START_SECTION=music (or live, sports, youtube).
+        val requestedSection = remember {
+            when (
+                (System.getProperty("nuvio.desktop.startSection")
+                    ?: System.getenv("NUVIO_DESKTOP_START_SECTION"))
+                    ?.trim()
+                    ?.lowercase()
+            ) {
+                "music" -> DesktopSection.MUSIC
+                "youtube" -> DesktopSection.YOUTUBE
+                "live", "livetv", "live_tv" -> DesktopSection.LIVE_TV
+                "sports" -> DesktopSection.SPORTS
+                else -> null
+            }
+        }
+        var activeSection by remember { mutableStateOf<DesktopSection?>(requestedSection) }
+        var iptvSearchRequest by remember { mutableStateOf<String?>(null) }
+        var iptvFavoriteChannelRequest by remember { mutableStateOf<String?>(null) }
+        var youtubeInitialVideo by remember { mutableStateOf<YouTubeVideoItem?>(null) }
+        val desktopTextSize by ThemeSettingsRepository.desktopTextSize.collectAsState()
+
+        // Do not parse the Live TV cache during app startup. The 29 MB gzipped
+        // guide expands to roughly 200 MB and was competing with the first
+        // frames. It is loaded on demand when Live TV is opened instead.
+        LaunchedEffect(Unit) {
+            ThemeSettingsRepository.ensureLoaded()
+        }
         val smokePlayerUrl = (
             System.getProperty("nuvio.desktop.smokePlayerUrl")
                 ?: System.getenv("NUVIO_DESKTOP_SMOKE_PLAYER_URL")
@@ -134,7 +202,7 @@ fun main(args: Array<String>) {
 
         SwingWindow(
             onCloseRequest = closeApplication,
-            title = if (smokePlayerUrl == null) "Nuvio" else "Nuvio Player Smoke",
+            title = if (smokePlayerUrl == null) "Nuvio One" else "Nuvio Player Smoke",
             state = windowState,
             icon = painterResource(appIconState.selected.transparentPreviewResource),
             init = ::configureMacosWindowBeforePeer,
@@ -151,7 +219,13 @@ fun main(args: Array<String>) {
             }
             LaunchedEffect(window, appIconState.selected) {
                 val backgroundSuffix = "-transparent"
-                val iconPath = "icons/app-icon-${appIconState.selected.key}$backgroundSuffix.png"
+                // The default ("Original") icon is the Nuvio One logo; the colour
+                // variants from the icon picker keep their own artwork.
+                val iconPath = if (appIconState.selected == com.nuvio.app.features.settings.AppIconOption.ORIGINAL) {
+                    "icons/nuvio-one-icon.png"
+                } else {
+                    "icons/app-icon-${appIconState.selected.key}$backgroundSuffix.png"
+                }
                 Thread.currentThread().contextClassLoader.getResourceAsStream(iconPath)?.use { stream ->
                     ImageIO.read(stream)?.let { image ->
                         window.iconImages = listOf(image)
@@ -179,8 +253,14 @@ fun main(args: Array<String>) {
             LaunchedEffect(windowState) {
                 // Only persist geometry while windowed: fullscreen/native-Windows-fullscreen
                 // coordinates aren't a meaningful "windowed position" to restore later.
-                snapshotFlow { Triple(windowState.placement, windowState.position, windowState.size) }
-                    .collect { (placement, position, size) ->
+                snapshotFlow {
+                    windowState.isMinimized to Triple(windowState.placement, windowState.position, windowState.size)
+                }
+                    .collect { (minimized, geometry) ->
+                        // A minimized window's geometry is the off-screen minimize rect; keep the
+                        // last real windowed position instead.
+                        if (minimized) return@collect
+                        val (placement, position, size) = geometry
                         val isFullscreen = fullscreenController.isFullscreen(window, windowState)
                         if (!isFullscreen && restoresMaximizedWindowPlacement) {
                             DesktopWindowModeStorage.saveWasMaximized(placement == WindowPlacement.Maximized)
@@ -227,12 +307,164 @@ fun main(args: Array<String>) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        // DIAGNOSTIC (0.1.214): logs every press before children see it, and whether it was consumed.
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    if (event.type == PointerEventType.Press) {
+                                        val p = event.changes.first().position
+                                        com.nuvio.app.features.youtube.OneTubeDebugLog.line("click-initial at ${p.x.toInt()},${p.y.toInt()}")
+                                    }
+                                }
+                            }
+                        }
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Final)
+                                    if (event.type == PointerEventType.Press) {
+                                        val p = event.changes.first().position
+                                        val consumed = event.changes.any { it.isConsumed }
+                                        com.nuvio.app.features.youtube.OneTubeDebugLog.line("click-final at ${p.x.toInt()},${p.y.toInt()} consumed=$consumed")
+                                    }
+                                }
+                            }
+                        }
                         .macosTitleBarDoubleClick(window = window, windowState = windowState),
                 ) {
                     ProvideDesktopWindowInsets(
                         isFullscreen = windowState.placement == WindowPlacement.Fullscreen,
                     ) {
-                        MiddleClickAutoscroll { App() }
+                        MiddleClickAutoscroll {
+                            CompositionLocalProvider(
+                                LocalDesktopSectionNavigation provides DesktopSectionNavigation(
+                                    active = activeSection,
+                                    open = { activeSection = it },
+                                    close = { activeSection = null },
+                                    openYouTubeVideo = { item: HomeYouTubeContinueWatchingItem ->
+                                        youtubeInitialVideo = YouTubeVideoItem(
+                                            videoId = item.videoId,
+                                            title = item.title,
+                                            author = item.author,
+                                            thumbnailUrl = item.thumbnailUrl,
+                                            durationMs = item.durationMs,
+                                            isLive = false,
+                                            startTimeSeconds = (item.positionMs / 1_000L).toInt(),
+                                            percentWatched = (item.progressFraction * 100).toInt(),
+                                        )
+                                        activeSection = DesktopSection.YOUTUBE
+                                    },
+                                    playLiveTvFavorite = { channelKey ->
+                                        iptvFavoriteChannelRequest = channelKey
+                                        activeSection = DesktopSection.LIVE_TV
+                                    },
+                                    content = { section ->
+                                        when (section) {
+                                            DesktopSection.LIVE_TV ->
+                                                IptvDesktopScreen(
+                                                    onBack = { activeSection = null },
+                                                    initialSearch = iptvSearchRequest,
+                                                    favoriteChannelRequest = iptvFavoriteChannelRequest,
+                                                    onFavoriteChannelHandled = { iptvFavoriteChannelRequest = null },
+                                                )
+                                            DesktopSection.SPORTS ->
+                                                SportsDesktopScreen(
+                                                    onBack = { activeSection = null },
+                                                    onWatch = { query ->
+                                                        iptvSearchRequest = query
+                                                        activeSection = DesktopSection.LIVE_TV
+                                                    },
+                                                )
+                                            DesktopSection.YOUTUBE ->
+                                                YouTubeDesktopScreen(
+                                                    onBack = { activeSection = null },
+                                                    initialVideo = youtubeInitialVideo,
+                                                    onInitialVideoHandled = { youtubeInitialVideo = null },
+                                                )
+                                            DesktopSection.CALENDAR -> {
+                                                val guide = IptvSession.guide
+                                                CalendarDesktopScreen(
+                                                    onBack = { activeSection = null },
+                                                    guideDays = buildIptvCalendarDays(
+                                                        guide = guide,
+                                                        nowMs = System.currentTimeMillis(),
+                                                    ).fromNow(System.currentTimeMillis()),
+                                                    reminderIds = IptvCalendarPlans.reminderIds,
+                                                    recordingIds = IptvCalendarPlans.recordingIds,
+                                                    onPlayAiring = { entry ->
+                                                        iptvSearchRequest = entry.title
+                                                        activeSection = DesktopSection.LIVE_TV
+                                                    },
+                                                    onToggleReminder = { entry ->
+                                                        IptvCalendarPlans.toggle(
+                                                            entry = entry,
+                                                            kind = IptvCalendarPlan.REMIND,
+                                                            channel = guide.channels.firstOrNull { it.key == entry.channelKey },
+                                                        )
+                                                    },
+                                                    onToggleRecord = { entry ->
+                                                        IptvCalendarPlans.toggle(
+                                                            entry = entry,
+                                                            kind = IptvCalendarPlan.RECORD,
+                                                            channel = guide.channels.firstOrNull { it.key == entry.channelKey },
+                                                        )
+                                                    },
+                                                    onOpenTitle = { item ->
+                                                        handleAppUrl(
+                                                            buildMetaDeepLinkUrl(
+                                                                type = item.contentType,
+                                                                id = item.contentId,
+                                                            ),
+                                                        )
+                                                        activeSection = null
+                                                    },
+                                                )
+                                            }
+                                            DesktopSection.MUSIC -> {
+                                                // Render Music at the same scale as the full player /
+                                                // queue (MusicPlayerHost below): platform density plus
+                                                // the text-size setting, without the theme's
+                                                // window-size UI scale, so it doesn't grow with the
+                                                // window (Spotify-like sizing).
+                                                val themed = LocalDensity.current
+                                                val platform = LocalNuvioPlatformDensity.current
+                                                val musicDensity = remember(themed, platform) {
+                                                    Density(platform.density, themed.fontScale)
+                                                }
+                                                CompositionLocalProvider(LocalDensity provides musicDensity) {
+                                                    MusicDesktopScreen(onBack = { activeSection = null })
+                                                }
+                                            }
+                                        }
+                                    },
+                                ),
+                            ) {
+                                App()
+                            }
+                        }
+                    }
+                    val baseDensity = LocalDensity.current
+                    val overlayDensity = remember(baseDensity, desktopTextSize) {
+                        Density(baseDensity.density, desktopTextSize.scale)
+                    }
+                    CompositionLocalProvider(
+                        LocalDensity provides overlayDensity,
+                        LocalNuvioPlatformDensity provides baseDensity,
+                    ) {
+                        MusicPlayerHost(Modifier.fillMaxSize())
+                        // A cast whose player was closed: still controllable here.
+                        com.nuvio.app.features.cast.CastMiniBar(
+                            Modifier.align(Alignment.BottomCenter).padding(
+                                bottom = if (MusicPlaybackQueue.current != null) 88.dp else 18.dp,
+                            ),
+                        )
+                        IptvLoadingPill(
+                            Modifier.align(Alignment.BottomEnd).padding(
+                                end = 18.dp,
+                                bottom = if (MusicPlaybackQueue.current != null) 88.dp else 18.dp,
+                            ),
+                        )
                     }
                 }
             } else {
