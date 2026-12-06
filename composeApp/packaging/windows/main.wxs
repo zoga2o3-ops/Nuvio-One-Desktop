@@ -82,9 +82,11 @@
     <?endif?>
 
     <!--
-      Binary:JpCaDll is declared by jpackage's own InstallDirNotEmptyDlg.wxs (JDK 17, which CI uses).
-      Declaring it here too fails light.exe with LGHT0091 (duplicate symbol), so it is not repeated.
+      Binary:JpCaDll. JDK 21's jpackage does not declare it (its InstallDirNotEmptyDlg.wxs references it),
+      so without this line light.exe fails with LGHT0094. JDK 17, which CI uses, declares it itself and
+      then this line gives LGHT0091 (duplicate symbol). Local builds use JDK 21, so the line is here.
     -->
+    <Binary Id="JpCaDll" SourceFile="wixhelper.dll" />
 
     <!--
       Declared but never scheduled, on purpose. Windows' own FindRelatedProducts sets
