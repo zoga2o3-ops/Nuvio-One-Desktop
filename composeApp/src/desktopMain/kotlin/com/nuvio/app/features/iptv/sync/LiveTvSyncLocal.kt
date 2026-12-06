@@ -455,8 +455,11 @@ internal object LiveTvSyncLocal {
             }
         }.orEmpty()
         val byTitle = sharedIds.groupBy(::titleOf)
+        // The same rule as the phone and TV: the playlist's id is added only when more than one IPTV playlist is on.
+        // Add-on lists don't count, and get no category ids of their own here.
+        val fileSources = sources.filter { it.kind != "addon" && it.enabled }
         return titles.flatMap { title ->
-            byTitle[title] ?: if (sources.size > 1) sources.map { "${it.id}::$title" } else listOf(title)
+            byTitle[title] ?: if (fileSources.size > 1) fileSources.map { "${it.id}::$title" } else listOf(title)
         }.distinct()
     }
 
