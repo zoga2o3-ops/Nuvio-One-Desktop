@@ -956,6 +956,8 @@ subtitle = "On-demand titles from your playlists",
 movies = moviesForPage,
 emptyMessage = "No movies found in your playlists.",
 onPlay = ::playMovie,
+sort = settings.vodDefaultSort,
+merge = settings.vodMergeDuplicates,
 )
 "series" -> {
     val open = openSeriesState
@@ -980,6 +982,8 @@ else {
     movies = seriesMovies,
     emptyMessage = "No series found. Your provider may not publish a series catalogue.",
     onPlay = ::openSeries,
+    sort = settings.vodDefaultSort,
+    merge = settings.vodMergeDuplicates,
     )
 }
 }

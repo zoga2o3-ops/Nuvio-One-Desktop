@@ -80,6 +80,11 @@ internal data class IptvSettings(
     val catchupEnabled: Boolean = true,
     /** How far back replays are offered, in hours. 0 = the whole archive the provider keeps. */
     val catchupHistoryHours: Int = 0,
+    // On Demand (movies and series). The TV's vod_default_sort and vod_merge_duplicates. Desktop only.
+    /** How a movie or series page is sorted unless the user picks: DEFAULT, NAME_AZ, NAME_ZA or SHUFFLE. */
+    val vodDefaultSort: String = "DEFAULT",
+    /** Shows each movie or series once, even when several playlists have it. */
+    val vodMergeDuplicates: Boolean = true,
 )
 
 internal object IptvSettingsStore {
@@ -156,6 +161,8 @@ internal object IptvSettingsStore {
             countryGuideCountries = o.stringList("country_guides"),
             catchupEnabled = o.bool("catchup_enabled") ?: defaults.catchupEnabled,
             catchupHistoryHours = o.int("catchup_history_hours") ?: defaults.catchupHistoryHours,
+            vodDefaultSort = o.str("vod_default_sort") ?: defaults.vodDefaultSort,
+            vodMergeDuplicates = o.bool("vod_merge_duplicates") ?: defaults.vodMergeDuplicates,
         )
     }
 
@@ -221,6 +228,8 @@ internal object IptvSettingsStore {
                 put("country_guides", buildJsonArray { settings.countryGuideCountries.forEach { add(JsonPrimitive(it)) } })
                 put("catchup_enabled", JsonPrimitive(settings.catchupEnabled))
                 put("catchup_history_hours", JsonPrimitive(settings.catchupHistoryHours))
+                put("vod_default_sort", JsonPrimitive(settings.vodDefaultSort))
+                put("vod_merge_duplicates", JsonPrimitive(settings.vodMergeDuplicates))
             }
 
     private fun JsonObject.bool(key: String): Boolean? = this[key]?.jsonPrimitive?.booleanOrNull

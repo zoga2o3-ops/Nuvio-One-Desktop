@@ -57,6 +57,7 @@ private val settingsTabs = listOf(
     "setup" to "Setup",
     "guide" to "Guide",
     "playback" to "Playback",
+    "on_demand" to "On Demand",
     "parental" to "Parental",
     "sync" to "Sync",
 )
@@ -172,6 +173,7 @@ internal fun IptvSettingsContent(
                 )
                 "guide" -> GuideTab(settings, onChange)
                 "playback" -> PlaybackTab(settings, onChange)
+                "on_demand" -> OnDemandTab(settings, onChange)
                 "parental" -> ParentalTab(settings, onChange)
                 "sync" -> SyncTab()
             }
@@ -417,7 +419,7 @@ private fun SetupTab(
         settings.sequentialNumbers,
     ) { onChange(settings.copy(sequentialNumbers = it)) }
 
-    SectionTitle("Names & groups")
+    SectionTitle("Channels")
     ToggleRow(
         "Clean group names",
         "Take country tags like \"US|\" or \"[UK]\" off the front of group names",
@@ -471,7 +473,7 @@ private fun SetupTab(
         }
     }
 
-    SectionTitle("Sorting")
+    SectionTitle("Groups")
     ChoiceRow(
         title = "Channel order",
         subtitle = "How the channel list is sorted, or set your own order",
@@ -541,7 +543,7 @@ private fun SetupTab(
         }
     }
 
-    SectionTitle("Sources")
+    SectionTitle("Playlists & guides")
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -846,8 +848,29 @@ private fun GroupOrderDialog(
 }
 
 @Composable
+private fun OnDemandTab(settings: IptvSettings, onChange: (IptvSettings) -> Unit) {
+    SectionTitle("Browsing")
+    ChoiceRow(
+        title = "Default sort order",
+        subtitle = "How each movie and series page is sorted unless you pick another order",
+        value = IptvVodOrder.label(settings.vodDefaultSort),
+        choices = IptvVodOrder.sortChoices,
+    ) { onChange(settings.copy(vodDefaultSort = it)) }
+    ToggleRow(
+        "Merge duplicates",
+        "Shows each movie or series once, even when several playlists have it",
+        settings.vodMergeDuplicates,
+    ) { onChange(settings.copy(vodMergeDuplicates = it)) }
+    SyncNote(
+        "Not on desktop yet: newest or oldest release, recently added and highest rated orders, " +
+            "per-provider movie and series switches, hidden categories, posters from add-ons, " +
+            "and Continue Watching on Home. Those need on-demand data the desktop doesn't keep.",
+    )
+}
+
+@Composable
 private fun GuideTab(settings: IptvSettings, onChange: (IptvSettings) -> Unit) {
-    SectionTitle("Guide")
+    SectionTitle("Guide layout")
     ToggleRow(
         "Show program details",
         "The description under each program in the guide",
@@ -883,7 +906,7 @@ private fun GuideTab(settings: IptvSettings, onChange: (IptvSettings) -> Unit) {
         choices = IptvCatchup.historyChoices.map { it.first.toString() to it.second },
     ) { onChange(settings.copy(catchupHistoryHours = it.toIntOrNull() ?: 0)) }
 
-    SectionTitle("Guide data")
+    SectionTitle("Guide listings")
     GuideSourcesSection()
     ChoiceRow(
         title = "EPG offset",
@@ -1193,7 +1216,7 @@ private fun PlaybackTab(settings: IptvSettings, onChange: (IptvSettings) -> Unit
         settings.rememberLastChannel,
     ) { onChange(settings.copy(rememberLastChannel = it)) }
 
-    SectionTitle("Recording")
+    SectionTitle("Recordings")
     ChoiceRow(
         title = "Start before",
         subtitle = "Padding added before a scheduled recording",

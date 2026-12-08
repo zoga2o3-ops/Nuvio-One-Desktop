@@ -5,13 +5,17 @@ import com.nuvio.app.features.addons.AddonRepository
 import com.nuvio.app.features.addons.buildAddonResourceUrl
 import com.nuvio.app.features.addons.fetchAddonResponseText
 import com.nuvio.app.features.youtube.OneTubeDebugLog
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.time.Instant
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -20,6 +24,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Live TV channels from installed Stremio-style addons: the `tv`, `sport` and `events` catalogs.
@@ -30,8 +35,41 @@ import kotlinx.serialization.json.jsonObject
 internal object IptvAddonChannels {
     private val liveTypes = setOf("tv", "sport", "sports", "events")
     private val json = Json { ignoreUnknownKeys = true }
-    private const val MAX_GUIDE_PAGES = 15
-    private const val GUIDE_PAGE_PAUSE_MS = 4_500L
+    /** Same as the TV app (AddonChannels): guide pages of 1,000 channels, up to 150 pages a day. */
+    private const val MAX_GUIDE_PAGES = 150
+    private const val GUIDE_PAGE_LIMIT = 1_000
+    /** Days a guide is read for at most (the TV app: 9). */
+    private const val MAX_GUIDE_DAYS = 9
+    /** Same limits as the TV app (AddonChannels): channels asked for per page, pages per genre, channels per list. */
+    private const val LIST_PAGE_LIMIT = 2_000
+    private const val MAX_LIST_PAGES = 150
+    private const val MAX_LIST_CHANNELS = 30_000
+    /**
+     * Background requests (lists and guides) to add-on servers per minute, shared by every list and guide
+     * loading at once. PenguPlay answers at most 15 a minute; the TV app keeps to 12 (AddonChannels).
+     * Tuning a channel never waits here.
+     */
+    private const val BACKGROUND_PER_MINUTE = 12
+    private val paceLock = Mutex()
+    private val paceTimes = ArrayDeque<Long>()
+
+    /** Waits until one more background request fits in the minute's budget, then counts it. */
+    private suspend fun paceAddonRequest() {
+        while (true) {
+            val waitMs = paceLock.withLock {
+                val now = System.currentTimeMillis()
+                while (paceTimes.isNotEmpty() && now - paceTimes.first() >= 60_000L) paceTimes.removeFirst()
+                if (paceTimes.size < BACKGROUND_PER_MINUTE) {
+                    paceTimes.addLast(now)
+                    0L
+                } else {
+                    60_000L - (now - paceTimes.first()) + 50L
+                }
+            }
+            if (waitMs <= 0L) return
+            delay(waitMs)
+        }
+    }
 
     private const val MANIFEST_SUFFIX = "/manifest.json"
 
@@ -151,12 +189,12 @@ internal object IptvAddonChannels {
             ?: error("This Live TV catalog is no longer in the addon.")
         OneTubeDebugLog.line("iptv-addon [${source.name}] catalog=${catalog.id} (${catalog.name}) type=${catalog.type}")
         val type = liveType(catalog.type)
-        val url = buildAddonResourceUrl(addon.manifestUrl, "catalog", type, catalog.id)
-        val metas = parseCatalogMetas(fetchAddonResponseText(url))
+        val metas = readCatalogPages(addon.manifestUrl, type, catalog)
         OneTubeDebugLog.line("iptv-addon [${source.name}] metas=${metas.size}")
+        val fallbackGroup = source.name.substringAfter(" · ", source.name)
         val seen = HashSet<String>()
         var number = 0
-        return metas.mapNotNull { meta ->
+        return metas.mapNotNull { (genre, meta) ->
             val itemId = meta.id.trim().takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val name = meta.name.trim().takeIf { it.isNotBlank() } ?: itemId
             val key = "${source.id}|$itemId"
@@ -170,8 +208,9 @@ internal object IptvAddonChannels {
                 tvgId = itemId,
                 tvgName = name,
                 logo = meta.logo ?: meta.poster,
-                // The group is the catalog ("Today"), not "Addon · Catalog": the addon name is already the source's heading.
-                group = source.name.substringAfter(" · ", source.name),
+                // The group is the genre the channel was read under, else its own genre, else the catalog part of the
+                // name ("Today"). The same groups the TV app makes for the same list.
+                group = genre.ifBlank { meta.firstGenre() ?: fallbackGroup },
                 number = number,
                 url = "",
                 headers = emptyMap(),
@@ -186,6 +225,62 @@ internal object IptvAddonChannels {
             )
         }
     }
+
+    /**
+     * Every channel of one list, read the way the TV app reads it (AddonChannels.readAll): once per genre the
+     * catalog offers (once without a genre when it offers none), page by page with "skip", and with a "limit"
+     * when the catalog takes one. Without this an add-on answers with its first page only (PenguPlay: 200).
+     * Each channel comes with the genre it was read under ("" when none). A later page that fails keeps the
+     * channels read before it.
+     */
+    private suspend fun readCatalogPages(
+        manifestUrl: String,
+        type: String,
+        catalog: AddonCatalog,
+    ): List<Pair<String, CatalogMeta>> {
+        val limit = if (catalog.extra.any { it.name.equals("limit", true) }) LIST_PAGE_LIMIT else null
+        val genres = catalog.extra.firstOrNull { it.name.equals("genre", true) }?.options
+            ?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct().orEmpty()
+        OneTubeDebugLog.line("iptv-addon list [${catalog.id}] genres=${genres.size} limit=${limit ?: "none"}")
+        val out = ArrayList<Pair<String, CatalogMeta>>()
+        for (genre in genres.ifEmpty { listOf("") }) {
+            if (out.size >= MAX_LIST_CHANNELS) break
+            val seen = HashSet<String>()
+            var skip = 0
+            for (page in 0 until MAX_LIST_PAGES) {
+                val parts = buildList {
+                    if (genre.isNotEmpty()) add("genre=" + URLEncoder.encode(genre, "UTF-8").replace("+", "%20"))
+                    if (skip > 0 || limit != null) add("skip=$skip")
+                    limit?.let { add("limit=$it") }
+                }
+                val extra = parts.joinToString("&").takeIf { it.isNotEmpty() }
+                val url = buildAddonResourceUrl(manifestUrl, "catalog", type, catalog.id, extra)
+                paceAddonRequest()
+                val metas = try {
+                    parseCatalogMetas(fetchAddonResponseText(url))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (page == 0) throw e
+                    OneTubeDebugLog.line("iptv-addon list [${catalog.id}] genre='$genre' page ${page + 1} failed: ${e.javaClass.simpleName} ${e.message.orEmpty().take(160)}; kept the channels before it")
+                    break
+                }
+                var added = 0
+                for (meta in metas) {
+                    if (!seen.add(meta.id)) continue
+                    out += genre to meta
+                    added++
+                }
+                if (metas.isEmpty() || added == 0 || out.size >= MAX_LIST_CHANNELS) break
+                skip += metas.size
+            }
+        }
+        return out
+    }
+
+    /** The first genre an item lists itself under (the TV app's "genres" of a meta), if any. */
+    private fun CatalogMeta.firstGenre(): String? =
+        runCatching { genres?.firstOrNull()?.jsonPrimitive?.contentOrNull }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
 
     /** The playable link for an addon channel, or null when the addon offers none right now. */
     suspend fun resolveStreamUrl(channel: LiveChannel): String? {
@@ -223,36 +318,67 @@ internal object IptvAddonChannels {
         val guideCatalog = manifest.catalogs.firstOrNull { c ->
             isLiveCatalog(c) && c.extra.any { it.name == "date" }
         } ?: return emptyMap()
-        val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
-            .format(Date())
+        val settings = IptvSettingsStore.load()
+        val dayFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+        val dayMs = 24L * 60 * 60_000L
+        val now = System.currentTimeMillis()
+        // The TV's window: from yesterday (or the past-hours setting, when shorter) up to the future-days setting.
+        val fromMs = maxOf(now - settings.epgPastHours * 3_600_000L, now - dayMs)
+        val toMs = now + settings.epgFutureDays * dayMs
         val byId = HashMap<String, MutableList<EpgProgram>>()
         val byName = HashMap<String, MutableList<EpgProgram>>()
-        var skip = 0
+        val limit = if (guideCatalog.extra.any { it.name.equals("limit", true) }) GUIDE_PAGE_LIMIT else null
         var pages = 0
-        for (page in 0 until MAX_GUIDE_PAGES) {
-            if (page > 0) delay(GUIDE_PAGE_PAUSE_MS)
-            val text = try {
-                fetchAddonResponseText(
-                    buildAddonResourceUrl(addon.manifestUrl, "catalog", liveType(guideCatalog.type), guideCatalog.id, "date=$day&skip=$skip"),
-                )
-            } catch (e: Exception) {
-                OneTubeDebugLog.line("iptv-addon guide [${source.name}] page ${page + 1} failed: ${e.javaClass.simpleName}")
-                break
+        var days = 0
+        var emptyAhead = 0
+        var d = fromMs - Math.floorMod(fromMs, dayMs)
+        while (d < toMs && days < MAX_GUIDE_DAYS) {
+            val day = dayFormat.format(Date(d))
+            val before = byId.values.sumOf { it.size }
+            val guideIds = HashSet<String>()
+            var skip = 0
+            for (page in 0 until MAX_GUIDE_PAGES) {
+                paceAddonRequest()
+                val extra = buildString {
+                    append("date=").append(day)
+                    if (skip > 0 || limit != null) append("&skip=").append(skip)
+                    limit?.let { append("&limit=").append(it) }
+                }
+                val text = try {
+                    fetchAddonResponseText(
+                        buildAddonResourceUrl(addon.manifestUrl, "catalog", liveType(guideCatalog.type), guideCatalog.id, extra),
+                    )
+                } catch (e: Exception) {
+                    OneTubeDebugLog.line("iptv-addon guide [${source.name}] $day page ${page + 1} failed: ${e.javaClass.simpleName} ${e.message.orEmpty().take(160)}")
+                    break
+                }
+                val guideChannels = parseGuideChannels(text)
+                // A page with no channel not seen before ends the day (the TV app does the same).
+                val newIds = guideChannels.count { guideIds.add(it.id) }
+                OneTubeDebugLog.line("iptv-addon guide [${source.name}] $day page ${page + 1}: ${guideChannels.size} channels, $newIds new")
+                if (guideChannels.isEmpty() || newIds == 0) break
+                pages++
+                for (gc in guideChannels) {
+                    byId.getOrPut(gc.id) { ArrayList() } += gc.programs
+                    byName.getOrPut(nameKey(gc.name)) { ArrayList() } += gc.programs
+                }
+                skip += guideChannels.size
             }
-            val guideChannels = parseGuideChannels(text)
-            if (guideChannels.isEmpty()) break
-            pages++
-            for (gc in guideChannels) {
-                byId.getOrPut(gc.id) { ArrayList() } += gc.programs
-                byName.getOrPut(nameKey(gc.name)) { ArrayList() } += gc.programs
+            val added = byId.values.sumOf { it.size } - before
+            // Days ahead: two empty days in a row end the guide, as on the TV.
+            if (d > now && added == 0) {
+                if (++emptyAhead >= 2) break
+            } else {
+                emptyAhead = 0
             }
-            skip += guideChannels.size
+            d += dayMs
+            days++
         }
         val result = channels.mapNotNull { channel ->
             val found = channel.addonItemId?.let(byId::get) ?: byName[nameKey(channel.name)] ?: return@mapNotNull null
             channel.key to found.sortedBy { it.startMs }
         }.toMap()
-        OneTubeDebugLog.line("iptv-addon guide [${source.name}] day=$day pages=$pages programmes for ${result.size} of ${channels.size} channels")
+        OneTubeDebugLog.line("iptv-addon guide [${source.name}] days=$days pages=$pages programmes for ${result.size} of ${channels.size} channels")
         return result
     }
 
@@ -313,6 +439,8 @@ internal object IptvAddonChannels {
         val poster: String? = null,
         /** The type the add-on lists this item under (a sport item can be typed "tv"). */
         val type: String = "",
+        /** The item's own genres, when the add-on gives them (the first one becomes the group). */
+        val genres: JsonArray? = null,
     )
 
     @Serializable

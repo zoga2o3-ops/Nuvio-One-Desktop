@@ -153,6 +153,37 @@ private fun EpisodeRow(episode: VodEpisode, onClick: () -> Unit) {
     }
 }
 
+/**
+ * How a movie or series page is ordered and whether duplicates are merged (the TV's On Demand settings,
+ * vod_default_sort and vod_merge_duplicates). Desktop keeps no release years, ratings or added dates, so
+ * the TV's Newest, Oldest, Recently Added and Highest Rated orders are not offered here.
+ */
+internal object IptvVodOrder {
+    /** The sort orders the desktop can show, as (saved value, label). */
+    val sortChoices: List<Pair<String, String>> = listOf(
+        "DEFAULT" to "Provider's order",
+        "NAME_AZ" to "A–Z",
+        "NAME_ZA" to "Z–A",
+        "SHUFFLE" to "Shuffle",
+    )
+
+    fun label(sort: String): String = sortChoices.firstOrNull { it.first == sort }?.second ?: sortChoices.first().second
+
+    /** The items in the order the page shows them. Merging keeps the first copy of each title. */
+    fun arrange(items: List<VodItem>, sort: String, merge: Boolean): List<VodItem> {
+        val merged = if (merge) items.distinctBy { titleKey(it.name) } else items
+        return when (sort) {
+            "NAME_AZ" -> merged.sortedBy { it.name.lowercase(Locale.ROOT) }
+            "NAME_ZA" -> merged.sortedByDescending { it.name.lowercase(Locale.ROOT) }
+            "SHUFFLE" -> merged.shuffled()
+            else -> merged
+        }
+    }
+
+    /** A title as duplicates are matched: letters and digits only, in lower case. */
+    internal fun titleKey(name: String): String = name.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+}
+
 /** Movies and Series pages: a poster grid over the playlist's on-demand entries. */
 @Composable
 internal fun IptvVodGridPane(
@@ -161,18 +192,21 @@ internal fun IptvVodGridPane(
     movies: List<VodItem>,
     emptyMessage: String,
     onPlay: (VodItem) -> Unit,
+    sort: String = "DEFAULT",
+    merge: Boolean = false,
 ) {
+    val shown = remember(movies, sort, merge) { IptvVodOrder.arrange(movies, sort, merge) }
     Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 18.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(title, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.4).sp)
                 Text(subtitle, fontSize = 11.5.sp, color = IptvDim)
             }
-            Text("${movies.size}", fontSize = 12.sp, color = IptvDim)
+            Text("${shown.size}", fontSize = 12.sp, color = IptvDim)
         }
         Spacer(Modifier.height(14.dp))
 
-        if (movies.isEmpty()) {
+        if (shown.isEmpty()) {
             Column(
                 Modifier.fillMaxWidth().height(260.dp)
                     .clip(RoundedCornerShape(14.dp))
@@ -198,7 +232,7 @@ internal fun IptvVodGridPane(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                items(movies, key = { it.key }) { movie ->
+                items(shown, key = { it.key }) { movie ->
                     VodCard(movie = movie, onClick = { onPlay(movie) })
                 }
             }
